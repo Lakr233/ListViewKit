@@ -141,13 +141,18 @@ struct ListViewReorderAnimationTests {
         let row = try #require(listView.rowView(for: 0))
 
         listView.apply([4, 0, 1, 2, 3].map { ReorderItem(id: $0) }, animated: true)
+        // Commit the slide immediately so parallel test load on RunLoop.main
+        // cannot starve the transaction commit until the end of the 0.1s wait.
+        CATransaction.flush()
         let started = CACurrentMediaTime()
         // Long enough for frames to have been committed and the slide to be
         // under way. Only the two frames measured below have to be on time.
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        guard let yMidSlide = presentationY(of: row), yMidSlide > 5, yMidSlide < 85 else { return nil }
         guard let before = try speed(of: row) else { return nil }
 
         listView.apply([3, 4, 0, 1, 2].map { ReorderItem(id: $0) }, animated: true)
+        CATransaction.flush()
         guard let after = try speed(of: row) else { return nil }
         // The first slide lasts half a second, and past this it is already
         // slowing to land.

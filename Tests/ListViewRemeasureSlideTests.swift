@@ -10,13 +10,11 @@
 //
 
 #if canImport(UIKit)
-    import QuartzCore
     import Testing
     import UIKit
     @testable import ListViewKit
 #elseif canImport(AppKit)
     import AppKit
-    import QuartzCore
     import Testing
     @testable import ListViewKit
 #endif
@@ -378,13 +376,13 @@ struct ListViewRemeasureSlideTests {
             let start = Date()
             advanceOneFrame()
             guard Date().timeIntervalSince(start) < 0.04 else { return nil }
-            let readStart = CACurrentMediaTime()
-            let box = try #require(presentationFrame(of: above))
+            let boxBefore = try #require(presentationFrame(of: above))
             let shown = try #require(presentationY(of: entering))
-            // Discard torn samples if the thread was preempted between the two
-            // presentation-layer reads under parallel test load.
-            guard CACurrentMediaTime() - readStart < 0.001 else { return nil }
-            gaps.append(abs(box.maxY - shown))
+            let boxAfter = try #require(presentationFrame(of: above))
+            // Discard torn samples if the presentation clock advanced between
+            // the two layer reads under parallel test load.
+            guard abs(boxAfter.maxY - boxBefore.maxY) < 0.5 else { return nil }
+            gaps.append(abs(boxBefore.maxY - shown))
             if abs(shown - entering.placedFrame.minY) > 1 { moved = true }
         }
         #expect(moved)
@@ -429,11 +427,13 @@ struct ListViewRemeasureSlideTests {
             let start = Date()
             advanceOneFrame()
             guard Date().timeIntervalSince(start) < 0.04 else { return nil }
-            let readStart = CACurrentMediaTime()
-            let box = try #require(presentationFrame(of: closing))
+            let boxBefore = try #require(presentationFrame(of: closing))
             let shown = try #require(presentationY(of: entering))
-            guard CACurrentMediaTime() - readStart < 0.001 else { return nil }
-            gaps.append(abs(box.maxY - shown))
+            let boxAfter = try #require(presentationFrame(of: closing))
+            // Discard torn samples if the presentation clock advanced between
+            // the two layer reads under parallel test load.
+            guard abs(boxAfter.maxY - boxBefore.maxY) < 0.5 else { return nil }
+            gaps.append(abs(boxBefore.maxY - shown))
         }
         return gaps
     }
