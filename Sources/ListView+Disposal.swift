@@ -242,7 +242,7 @@ extension ListView {
         }
 
         /// The picture hangs from the box's top, as a row's contents do.
-        override var isFlipped: Bool {
+        nonisolated override var isFlipped: Bool {
             true
         }
 

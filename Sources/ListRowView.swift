@@ -35,6 +35,10 @@
         /// it.
         var isOfferedToRowAnimator = false
 
+        /// Whether this view is currently mounted in its list's `visibleRows`,
+        /// letting recycling check reuse in O(1) without allocating a Set.
+        var isMountedInList = false
+
         /// Called before this row is filled in, including the first time and
         /// including a row already on screen. Clear transient state here:
         /// text, images, menus, callbacks, in-flight requests. Must be
@@ -76,7 +80,7 @@
     /// registered without a height closure is measured from those constraints
     /// instead, on a hidden prototype.
     open class ListRowView: NSView {
-        override open var isFlipped: Bool {
+        nonisolated override open var isFlipped: Bool {
             true
         }
 
@@ -100,6 +104,10 @@
         /// it.
         var isOfferedToRowAnimator = false
 
+        /// Whether this view is currently mounted in its list's `visibleRows`,
+        /// letting recycling check reuse in O(1) without allocating a Set.
+        var isMountedInList = false
+
         /// Called before this row is filled in, including the first time and
         /// including a row already on screen. Clear transient state here:
         /// text, images, menus, callbacks, in-flight requests. Must be
@@ -115,6 +123,8 @@
 
         override public init(frame: CGRect) {
             super.init(frame: frame)
+            postsFrameChangedNotifications = false
+            postsBoundsChangedNotifications = false
             wantsLayer = true
             layer?.masksToBounds = true
         }

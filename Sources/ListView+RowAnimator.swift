@@ -169,8 +169,8 @@ extension ListView {
         }
         rowAnimatorLink = nil
         scrollLedger.reset(offsetY: contentOffset.y)
-        for row in visibleRows.values.map(\.view) {
-            clearRowDisplacement(on: row)
+        for entry in visibleRows.values {
+            clearRowDisplacement(on: entry.view)
         }
         refreshMountOverscan()
         requestLayout()
@@ -220,10 +220,11 @@ extension ListView {
         defer { isDrivingRowAnimator = wasRunning }
         // Read once: the answer is the same for every row of the pass.
         let keepsRowsReady = isPreparing
-        withoutListAnimation {
+        let mounted = keepsRowsReady ? mountRect : .zero
+        withoutImplicitAnimation {
             for (identifier, entry) in visibleRows {
                 guard let index = indexByID[identifier] else { continue }
-                if keepsRowsReady, isKeptOnlyForPreparation(entry.view, at: index, identifier: identifier) {
+                if keepsRowsReady, isKeptOnlyForPreparation(entry.view, at: index, identifier: identifier, mounted: mounted) {
                     leaveRowToItsPlacement(entry.view)
                     continue
                 }
@@ -273,7 +274,7 @@ extension ListView {
     /// returns early too, but by then the context has been paid for.
     func clearRowDisplacement(on row: ListRowView) {
         guard row.presentationOffset != 0 else { return }
-        withoutListAnimation { setRowPresentationOffset(0, on: row) }
+        withoutImplicitAnimation { setRowPresentationOffset(0, on: row) }
     }
 
     /// Lets the animator drop the state it keeps for a mount that has ended.
@@ -352,8 +353,8 @@ extension ListView {
             rowAnimator?.reset()
         }
         scrollLedger.reset(offsetY: contentOffset.y)
-        for row in visibleRows.values.map(\.view) {
-            clearRowDisplacement(on: row)
+        for entry in visibleRows.values {
+            clearRowDisplacement(on: entry.view)
         }
     }
 }

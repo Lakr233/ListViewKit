@@ -50,6 +50,11 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     private(set) final var items: [Item] = []
     final var indexByID: [Item.ID: Int] = [:]
     private final var registrations: [ListRowRegistration<Item>] = []
+    /// Cached registration capabilities derived in ``rows(_:)`` so hot paths
+    /// avoid scanning registrations or running `.when` predicates needlessly.
+    final var hasAnyPrepareHandler = false
+    final var hasUnconditionalRegistration = false
+    private final var hasAnyHeightDependsOnIndex = false
 
     /// Set in `init` rather than lazily: a lazy initializer is evaluated in a
     /// nonisolated context, which cannot name a main-actor-isolated generic
@@ -280,8 +285,19 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// an estimate cannot make a measured height wrong.
     public final var estimatedRowHeight: CGFloat = 44
 
+    /// Geometry generation last applied to all mounted rows. Pure scroll
+    /// frames leave both the layout generation and `insetGeneration` unchanged,
+    /// so `layoutContent` skips rescanning mounted rows' frames.
+    private final var appliedRowFramesGeneration: (layout: UInt64, inset: UInt64) = (0, 0)
+    private final var insetGeneration: UInt64 = 0
+
     public final var topInset: CGFloat = 0 {
-        didSet { requestLayout() }
+        didSet {
+            if topInset != oldValue {
+                insetGeneration &+= 1
+            }
+            requestLayout()
+        }
     }
 
     public final var bottomInset: CGFloat = 0 {
@@ -319,6 +335,9 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     open func rows(@ListRowsBuilder<Item> _ build: () -> [ListRowRegistration<Item>]) {
         registrations = build()
         precondition(!registrations.isEmpty, "A list needs at least one row type.")
+        hasAnyPrepareHandler = registrations.contains { $0.prepare != nil }
+        hasUnconditionalRegistration = registrations.contains { $0.matches == nil }
+        hasAnyHeightDependsOnIndex = registrations.contains(where: \.heightDependsOnIndex)
         reusePools = .init(repeating: [], count: registrations.count)
         poolGeneration &+= 1
         for prototype in prototypes.values {
@@ -366,7 +385,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         let previousGeometry = animated ? rowLayout.geometry : nil
         let previousIndexByID = indexByID
         let previousItems = items
-        let previouslyMounted = Set(visibleRows.keys)
+        let previouslyMounted: Set<Item.ID> = animated ? Set(visibleRows.keys) : []
 
         let previousCount = items.count
         items = newItems
@@ -382,33 +401,43 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
                 movedRowsMeasuredByIndex(difference.moved)
             )
         }
-        // Settle the viewport before anything animates: rows placed at their
-        // estimate would animate to the wrong height and snap once the real
-        // one arrives.
-        measureViewport()
+        // Settle the viewport before anything animates or reconfigures mounted
+        // rows: rows placed at their estimate would animate to the wrong height
+        // and snap once the real one arrives. For an unanimated apply with no
+        // rows mounted yet, `layoutNow()` below measures and mounts in one pass.
+        if animated || !visibleRows.isEmpty || layoutContentDepth > 0 {
+            measureViewport()
+        }
 
-        for identifier in difference.changed {
-            reconfigureRow(with: identifier)
+        if !visibleRows.isEmpty {
+            for identifier in difference.changed {
+                reconfigureRow(with: identifier)
+            }
         }
         notePreparationChanges(of: difference.changed)
         // A row that only moved was configured with the index it had before.
         // Only the mounted ones show that index, so only they are filled in
         // again; the rest pick up the new one when they are next mounted.
-        for identifier in Array(visibleRows.keys) {
-            guard let previousIndex = previousIndexByID[identifier],
-                  let index = indexByID[identifier],
-                  previousIndex != index,
-                  previousItems[previousIndex] == items[index]
-            else { continue }
-            reconfigureRow(with: identifier)
+        if !visibleRows.isEmpty, !difference.moved.isEmpty {
+            for identifier in Array(visibleRows.keys) {
+                guard let previousIndex = previousIndexByID[identifier],
+                      let index = indexByID[identifier],
+                      previousIndex != index,
+                      previousItems[previousIndex] == items[index]
+                else { continue }
+                reconfigureRow(with: identifier)
+            }
         }
-        prepareVisibleRows()
 
         guard animated, let previousGeometry else {
+            if layoutContentDepth > 0 {
+                prepareVisibleRows()
+            }
             requestLayout()
             layoutNow()
             return
         }
+        prepareVisibleRows()
         // Every new row fades in. One that opens a seam also grows out of
         // it; the others stand where they belong (`ListView+Seams.swift`).
         let openingSeams = openingSeams(
@@ -489,7 +518,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// a list where no registration asked for this skips the walk entirely:
     /// a moved row there keeps its height whatever it is.
     private final func movedRowsMeasuredByIndex(_ moved: [Item.ID]) -> [Item.ID] {
-        guard registrations.contains(where: \.heightDependsOnIndex) else { return [] }
+        guard hasAnyHeightDependsOnIndex, !moved.isEmpty else { return [] }
         return moved.filter { identifier in
             guard let index = indexByID[identifier],
                   let registrationIndex = registrationIndex(for: items[index])
@@ -551,7 +580,9 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         }
         guard items.count > previousCount else { return }
         rowLayout.appendRows(count: items.count - previousCount)
-        prepareVisibleRows()
+        if layoutContentDepth > 0 {
+            prepareVisibleRows()
+        }
         requestLayout()
         layoutNow()
     }
@@ -586,6 +617,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         // Recycled rows may still be attached until the next layout.
         removeUnusedRowsFromSuperview()
         for entry in visibleRows.values {
+            entry.view.isMountedInList = false
             forgetRowAnimation(of: entry.view)
             stopUnfolding(entry.view)
             entry.view.removeFromSuperview()
@@ -1017,7 +1049,10 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         // A pass inside a host's animation — the keyboard resizing the list,
         // say — moves the viewport on screen over the length of that
         // animation, while this pass only sees where it ends up.
-        holdMountedRows(for: ambientAnimationDuration)
+        let ambientDuration = ambientAnimationDuration
+        if ambientDuration > 0 {
+            holdMountedRows(for: ambientDuration)
+        }
         // After the measurement, which is where a new width is noticed.
         if isPreparationEnabled {
             refreshPreparationReach()
@@ -1026,8 +1061,15 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         if contentOffset.y >= minimumContentOffset.y, contentOffset.y <= maximumContentOffset.y {
             recycleRowsOutsideViewport()
         }
+        let currentGeneration = (layout: rowLayout.geometryGeneration, inset: insetGeneration)
+        let framesNeedUpdate = appliedRowFramesGeneration != currentGeneration
         prepareVisibleRows()
-        updateVisibleRowFrames(animated: false)
+        if framesNeedUpdate {
+            withoutImplicitAnimation {
+                updateMountedRowFrames(animated: false)
+            }
+            appliedRowFramesGeneration = currentGeneration
+        }
 
         #if DEBUG
             // Asserted on the placements, so it keeps checking the layout even
@@ -1043,11 +1085,25 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
             }
         #endif
 
-        removeUnusedRowsFromSuperview()
-        settleNewlyPlacedRows()
+        // When no ambient animation is active, the host's own layout pass
+        // immediately descends into every subview marked for layout as soon as
+        // `layoutContent()` returns, avoiding an extra `layoutSubtreeIfNeeded`
+        // auto-layout probe per row. Inside an ambient animation, newly placed
+        // rows must settle here with animation suppressed.
+        if ambientDuration > 0 {
+            settleNewlyPlacedRows()
+        } else if !rowsPendingSettle.isEmpty {
+            rowsPendingSettle.removeAll(keepingCapacity: true)
+        }
         applyRowAnimator()
         layoutPassWorkedOnRows = layoutPassMountedRows || rowLayout.measurementCount != measurementsBefore
         schedulePreparation()
+        // If `prepareRows()` is queued to run immediately in this run-loop
+        // turn, let it reclaim recycled views before detaching unused ones;
+        // `prepareRows()` calls `removeUnusedRowsFromSuperview()` when done.
+        if !isPreparationScheduled || rowsPendingRemoval.count > visibleRows.count {
+            removeUnusedRowsFromSuperview()
+        }
     }
 
     /// Returns the rows to rest whenever the list changes windows.
@@ -1079,7 +1135,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         guard !rowsPendingSettle.isEmpty else { return }
         let pending = rowsPendingSettle
         rowsPendingSettle.removeAll(keepingCapacity: true)
-        withoutListAnimation {
+        withoutImplicitAnimation {
             for view in pending where view.superview === self {
                 view.layoutNow()
             }
@@ -1137,11 +1193,16 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     final func updateVisibleRowFrames(animated: Bool) {
         rowLayout.prepareForLayout()
         contentSize = supposedContentSize
+        updateMountedRowFrames(animated: animated)
+        appliedRowFramesGeneration = (rowLayout.geometryGeneration, insetGeneration)
+        removeUnusedRowsFromSuperview()
+    }
+
+    private final func updateMountedRowFrames(animated: Bool) {
         for (identifier, entry) in visibleRows {
             guard let index = indexByID[identifier] else { continue }
             updateFrame(of: entry.view, to: rectForRow(at: index), animated: animated)
         }
-        removeUnusedRowsFromSuperview()
     }
 
     /// Compared against ``ListRowView/placedFrame`` rather than the view's own
@@ -1189,7 +1250,11 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// The index is the registration's position in the ``rows(_:)``
     /// declaration. Not overridable: measurement calls it for every row.
     public final func registrationIndex(for item: Item) -> Int? {
-        for index in registrations.indices {
+        let count = registrations.count
+        if count == 1, registrations[0].matches == nil {
+            return 0
+        }
+        for index in 0 ..< count {
             guard let matches = registrations[index].matches else { return index }
             if matches(item) { return index }
         }
@@ -1202,13 +1267,27 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         return registrations[index].estimatedHeight ?? estimatedRowHeight
     }
 
-    /// The estimate every item gets when it does not depend on the item: the
-    /// first registration claims everything, or there are none yet. Nil when
-    /// each item has to be asked.
+    /// The estimate every item gets when it does not depend on the item:
+    /// every registration yields the same estimate, and either an
+    /// unconditional registration covers every item or that estimate already
+    /// equals `estimatedRowHeight`. Nil when each item has to be asked.
     final var uniformEstimatedHeight: CGFloat? {
-        guard let first = registrations.first else { return estimatedRowHeight }
-        guard first.matches == nil else { return nil }
-        return first.estimatedHeight ?? estimatedRowHeight
+        let count = registrations.count
+        guard count > 0 else { return estimatedRowHeight }
+        let first = registrations[0]
+        let estimate = first.estimatedHeight ?? estimatedRowHeight
+        var hasUnconditional = first.matches == nil
+        for index in 1 ..< count {
+            let registration = registrations[index]
+            if (registration.estimatedHeight ?? estimatedRowHeight) != estimate {
+                return nil
+            }
+            if registration.matches == nil {
+                hasUnconditional = true
+            }
+        }
+        guard hasUnconditional || estimate == estimatedRowHeight else { return nil }
+        return estimate
     }
 
     final func registration(_ index: Int) -> ListRowRegistration<Item> {
@@ -1244,9 +1323,22 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     }
 
     /// Mounts a row for every index the mounted area covers that has none.
+    ///
+    /// Suppression is opened lazily on the first missing row so scroll frames
+    /// that mount nothing pay zero transaction overhead, while cold loads and
+    /// large jumps share a single suppression scope across all entering rows.
     final func prepareVisibleRows() {
-        for index in rowLayout.indices(intersecting: mountRect) {
-            ensureRowView(at: index)
+        let indices = rowLayout.indices(intersecting: mountRect)
+        for index in indices {
+            guard index >= 0, index < items.count,
+                  visibleRows[items[index].id] == nil
+            else { continue }
+            withoutImplicitAnimation {
+                for remaining in index ..< indices.upperBound {
+                    ensureRowView(at: remaining)
+                }
+            }
+            return
         }
     }
 
@@ -1296,21 +1388,22 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         // sitting at someone else's frame, so configuring it there would lay
         // its contents out against a size about to change, and parenting it
         // there would show it in the wrong place for a frame.
-        setRowFrame(rectForRow(at: index), on: view, animated: false)
+        // Filled in without animating inside the same suppression group: a
+        // pooled row still shows the previous item, and whatever the
+        // configuration changes would otherwise travel from that item's values
+        // on the curve of any animation the host has open around the pass.
         view.beginMount()
         rowsPendingSettle.append(view)
-        // Filled in without animating. A pooled row still shows the previous
-        // item, and whatever the configuration changes would otherwise travel
-        // from that item's values on the curve of any animation the host has
-        // open around the pass.
-        withoutListAnimation {
+        withoutImplicitAnimation {
+            setRowFrame(rectForRow(at: index), on: view, animated: false)
             view.prepareForReuse()
             configureRowView(view, with: item, at: index, registrationIndex: registrationIndex)
         }
         view.requestLayout()
+        view.isMountedInList = true
         visibleRows[item.id] = (view, registrationIndex)
         if view.superview !== self {
-            addSubview(view)
+            addRowSubview(view)
         }
     }
 
@@ -1431,17 +1524,32 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// Runs once per layout pass, so it is not overridable; every row it
     /// unmounts goes through the overridable ``recycleRow(with:)``.
     private final func recycleRowsOutsideViewport() {
+        guard !visibleRows.isEmpty else { return }
         // Wider than the mounted area while rows are kept ready past it, and
         // the same rectangle otherwise.
         let visibleRect = retentionRect
-        let now = CACurrentMediaTime()
-        heldRows = heldRows.filter { $0.value > now }
-        let stale = visibleRows.compactMap { identifier, _ -> Item.ID? in
-            guard let index = indexByID[identifier],
-                  let frame = rowLayout.frame(for: index)
-            else { return identifier }
-            if heldRows[identifier] != nil { return nil }
-            return frame.intersects(visibleRect) ? nil : identifier
+        if !heldRows.isEmpty {
+            let now = CACurrentMediaTime()
+            heldRows = heldRows.filter { $0.value > now }
+        }
+        let horizontalOverlaps = rowLayout.width > 0
+            && visibleRect.width > 0
+            && visibleRect.maxX > 0
+            && visibleRect.minX < rowLayout.width
+        let retainedIndices = horizontalOverlaps
+            ? rowLayout.indices(intersecting: visibleRect)
+            : 0 ..< 0
+        let hasHeldRows = !heldRows.isEmpty
+        var stale: [Item.ID] = []
+        for (identifier, _) in visibleRows {
+            guard let index = indexByID[identifier] else {
+                stale.append(identifier)
+                continue
+            }
+            if hasHeldRows, heldRows[identifier] != nil { continue }
+            if !retainedIndices.contains(index) || rowLayout.height(at: index) == 0 {
+                stale.append(identifier)
+            }
         }
         for identifier in stale {
             recycleRow(with: identifier)
@@ -1485,12 +1593,17 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     @discardableResult
     open func recycleRow(with identifier: Item.ID) -> ListRowView? {
         guard let entry = visibleRows.removeValue(forKey: identifier) else { return nil }
+        entry.view.isMountedInList = false
         // What was prepared for this mount went with it.
         if !preparationSlices.isEmpty {
             preparationSlices[identifier] = nil
         }
-        heldRows[identifier] = nil
-        stopUnfolding(entry.view)
+        if !heldRows.isEmpty {
+            heldRows[identifier] = nil
+        }
+        if !unfoldingRows.isEmpty {
+            stopUnfolding(entry.view)
+        }
         // Whatever the animator was showing belonged to the item leaving, so
         // it does not travel to the next one on the same view, and neither
         // does the spring it was showing it with.
@@ -1501,15 +1614,14 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         return entry.view
     }
 
-    /// Runs twice in every layout pass, which on most frames of a scroll has
-    /// recycled nothing. The early return keeps those frames from building a
-    /// set of every mounted row only to find nothing to look up in it.
-    private final func removeUnusedRowsFromSuperview() {
+    /// Removes views that were recycled during this pass and not reclaimed by
+    /// a subsequent mount. Checking `isMountedInList` avoids allocating an
+    /// array and set of every mounted view on every recycle frame.
+    final func removeUnusedRowsFromSuperview() {
         guard !rowsPendingRemoval.isEmpty else { return }
         let pending = rowsPendingRemoval
         rowsPendingRemoval.removeAll(keepingCapacity: true)
-        let reused = Set(visibleRows.values.map { ObjectIdentifier($0.view) })
-        for view in pending where !reused.contains(ObjectIdentifier(view)) {
+        for view in pending where !view.isMountedInList {
             view.removeFromSuperview()
         }
     }
