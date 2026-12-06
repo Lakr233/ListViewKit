@@ -1099,10 +1099,15 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         layoutPassWorkedOnRows = layoutPassMountedRows || rowLayout.measurementCount != measurementsBefore
         schedulePreparation()
         // If `prepareRows()` is queued to run immediately in this run-loop
-        // turn, let it reclaim recycled views before detaching unused ones;
-        // `prepareRows()` calls `removeUnusedRowsFromSuperview()` when done.
+        // turn, let it reclaim off-screen recycled views before detaching
+        // unused ones; `prepareRows()` calls `removeUnusedRowsFromSuperview()`
+        // when done. Any recycled view whose last placement still overlaps the
+        // mounted area must detach immediately so it cannot ghost over visible
+        // content for a frame.
         if !isPreparationScheduled || rowsPendingRemoval.count > visibleRows.count {
             removeUnusedRowsFromSuperview()
+        } else {
+            removeUnusedRowsIntersectingMountRect()
         }
     }
 
@@ -1116,6 +1121,9 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// neither is worth finishing.
     override open func windowDidChange() {
         super.windowDidChange()
+        if window == nil {
+            removeUnusedRowsFromSuperview()
+        }
         guard rowAnimator != nil else { return }
         resetRowAnimator()
     }
@@ -1331,7 +1339,8 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         let indices = rowLayout.indices(intersecting: mountRect)
         for index in indices {
             guard index >= 0, index < items.count,
-                  visibleRows[items[index].id] == nil
+                  visibleRows[items[index].id] == nil,
+                  rowLayout.height(at: index) > 0
             else { continue }
             withoutImplicitAnimation {
                 for remaining in index ..< indices.upperBound {
@@ -1349,7 +1358,8 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// calls only when there is a row to mount.
     final func ensureRowView(at index: Int) {
         guard index >= 0, index < items.count,
-              visibleRows[items[index].id] == nil
+              visibleRows[items[index].id] == nil,
+              rowLayout.height(at: index) > 0
         else { return }
         if layoutContentDepth > 0 {
             layoutPassMountedRows = true
@@ -1425,7 +1435,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
 
         // A changed item may now belong to a different row type.
         if registrationIndex(for: item) != entry.registration {
-            recycleRow(with: identifier)
+            recycleRow(with: identifier)?.removeFromSuperview()
             ensureRowView(at: index)
             return
         }
@@ -1623,6 +1633,24 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         rowsPendingRemoval.removeAll(keepingCapacity: true)
         for view in pending where !view.isMountedInList {
             view.removeFromSuperview()
+        }
+    }
+
+    /// Detaches recycled views whose last placement still overlaps the mounted
+    /// area, keeping only off-screen views attached for a queued
+    /// ``prepareRows()`` pass to reclaim without superview churn.
+    private final func removeUnusedRowsIntersectingMountRect() {
+        guard !rowsPendingRemoval.isEmpty else { return }
+        let mounted = mountRect
+        let pending = rowsPendingRemoval
+        rowsPendingRemoval.removeAll(keepingCapacity: true)
+        for view in pending {
+            guard !view.isMountedInList, view.superview === self else { continue }
+            if view.placedFrame.offsetBy(dx: 0, dy: -topInset).intersects(mounted) {
+                view.removeFromSuperview()
+            } else {
+                rowsPendingRemoval.append(view)
+            }
         }
     }
 

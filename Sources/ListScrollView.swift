@@ -1765,6 +1765,7 @@ import QuartzCore
                 || _isBouncing
                 || _rubberBandAnimation != nil
                 || _momentumAnimation != nil
+                || _scrollAnimationIsExcludedFromTravel
                 || !scrollingContext.completed
             else { return }
             let currentContentOffset = contentOffset

@@ -336,7 +336,12 @@ extension ListView {
         isPreparationScheduled = false
         preparationPassCount &+= 1
         // A pass reached from inside a layout would mount under it.
-        guard isPreparationEnabled, layoutContentDepth == 0 else { return }
+        guard isPreparationEnabled, layoutContentDepth == 0 else {
+            if layoutContentDepth == 0 {
+                removeUnusedRowsFromSuperview()
+            }
+            return
+        }
 
         // The width has to be current first, as for any measurement.
         rowLayout.prepareForLayout()
@@ -461,6 +466,9 @@ extension ListView {
             for index in indices {
                 let item = items[index]
                 if visibleRows[item.id] != nil { continue }
+                if !rowLayout.isPending(at: index), rowLayout.height(at: index) == 0 {
+                    continue
+                }
                 if let changedAt = preparationChangedAt[item.id] {
                     let wait = Self.preparationQuietPeriod - (now - changedAt)
                     if wait > 0 {
