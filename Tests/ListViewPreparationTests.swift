@@ -306,6 +306,9 @@ struct ListViewPreparationTests {
             // What is left of the frame: one pass, which takes one step.
             guard listView.isPreparationScheduled else { continue }
             probe.events.removeAll()
+            // Keep the pass inside the travelling window even if the CI VM
+            // stalled for >100ms between `scroll` and `prepareRows`.
+            listView.lastPreparationTravelAt = CACurrentMediaTime()
             listView.prepareRows()
             #expect(probe.events.count <= 1, "a pass of a scroll took \(probe.events)")
             probe.events.removeAll()
