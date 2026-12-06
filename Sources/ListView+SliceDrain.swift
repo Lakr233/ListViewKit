@@ -19,8 +19,9 @@ extension ListView {
     /// measurement is adapter work of arbitrary cost, so the pass is bounded by
     /// time rather than row count: cheap rows drain by the hundreds, expensive
     /// text layout stops after a few and leaves the rest of the frame to
-    /// rendering. At 120Hz a frame is 8.3ms, so 5ms leaves room to draw.
-    static var sliceBudget: CFTimeInterval { 0.005 }
+    /// rendering. At 120Hz a frame is 8.33ms, so 2ms leaves ample headroom for
+    /// layout, drawing, and compositing without dropping frames.
+    static var sliceBudget: CFTimeInterval { 0.002 }
 
     /// How long the width must hold still before off-screen measurement
     /// resumes. A churning width — a pane animation, a programmatic resize —
@@ -91,14 +92,18 @@ extension ListView {
             return
         }
 
-        let offsetDelta = rowLayout.drainPendingRows(
+        let (offsetDelta, heightChanged) = rowLayout.drainPendingRows(
             intersecting: preparationRect,
             anchoredAt: viewportRect,
             deadline: CACurrentMediaTime() + Self.sliceBudget
         )
-        compensateScrollOffset(by: offsetDelta)
-        contentSize = supposedContentSize
-        requestLayout()
+        if offsetDelta != 0 {
+            compensateScrollOffset(by: offsetDelta)
+        }
+        if heightChanged || offsetDelta != 0 {
+            contentSize = supposedContentSize
+            requestLayout()
+        }
         scheduleSliceDrain()
     }
 }

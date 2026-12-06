@@ -140,6 +140,16 @@ public struct ListBouncyAnimator: Equatable {
         var attachments: [Int: Attachment] = [:]
         var clock: TimeInterval = 0
         var lastPrune: TimeInterval = 0
+        var hasActiveAttachment = false
+
+        func isActive(_ attachment: Attachment) -> Bool {
+            abs(attachment.displacement) > ListBouncyAnimator.restingDisplacement
+                || abs(attachment.velocity) > CGFloat(ListBouncyAnimator.restingVelocity)
+        }
+
+        func recomputeActiveState() {
+            hasActiveAttachment = attachments.values.contains(where: isActive)
+        }
     }
 
     private(set) var board = Board()
@@ -197,13 +207,18 @@ public struct ListBouncyAnimator: Equatable {
     /// frequency is in hertz, so ω = 2πf, and its damping is the ratio ζ;
     /// ``SoftConstraint`` is the arithmetic itself. Afterwards the tail is
     /// snapped, so a settled row reads exactly its placement.
-    private func step(_ attachment: inout Board.Attachment, by deltaTime: TimeInterval) {
+    private func step(
+        _ attachment: inout Board.Attachment,
+        angularFrequency: CGFloat,
+        dampingRatio: CGFloat,
+        by deltaTime: TimeInterval
+    ) {
         SoftConstraint.step(
             position: &attachment.displacement,
             velocity: &attachment.velocity,
             towards: 0,
-            angularFrequency: 2 * CGFloat.pi * frequency,
-            dampingRatio: damping,
+            angularFrequency: angularFrequency,
+            dampingRatio: dampingRatio,
             deltaTime: deltaTime
         )
         if abs(attachment.displacement) <= Self.restingDisplacement,
@@ -239,10 +254,7 @@ extension ListBouncyAnimator: ListRowAnimator {
 
     /// Frames are owed while any attachment is still on its way home.
     public var wantsNextFrame: Bool {
-        board.attachments.contains {
-            abs($0.value.displacement) > Self.restingDisplacement
-                || abs($0.value.velocity) > CGFloat(Self.restingVelocity)
-        }
+        board.hasActiveAttachment
     }
 
     /// The original's `shouldInvalidateLayout(forBoundsChange:)` and the
@@ -255,17 +267,37 @@ extension ListBouncyAnimator: ListRowAnimator {
     /// lift.
     public mutating func willUpdate(_ context: ListAnimatorContext) {
         board.clock += context.deltaTime
-        for key in board.attachments.keys {
-            guard var attachment = board.attachments[key] else { continue }
-            pump(&attachment, delta: context.scrollDelta, touchY: context.interactionAnchorY)
-            step(&attachment, by: context.deltaTime)
-            board.attachments[key] = attachment
+        guard !board.attachments.isEmpty else {
+            board.hasActiveAttachment = false
+            return
         }
+        let angularFrequency = 2 * CGFloat.pi * frequency
+        let dampingRatio = damping
+        let scrollDelta = context.scrollDelta
+        let touchY = context.interactionAnchorY
+        let deltaTime = context.deltaTime
+        var anyActive = false
+        var index = board.attachments.startIndex
+        while index < board.attachments.endIndex {
+            var attachment = board.attachments.values[index]
+            pump(&attachment, delta: scrollDelta, touchY: touchY)
+            step(&attachment, angularFrequency: angularFrequency, dampingRatio: dampingRatio, by: deltaTime)
+            if board.isActive(attachment) {
+                anyActive = true
+            }
+            board.attachments.values[index] = attachment
+            board.attachments.formIndex(after: &index)
+        }
+        board.hasActiveAttachment = anyActive
         // Attachments whose rows have not been offered for a while belong to
         // rows that are no longer mounted; nothing on screen shows them.
         if board.clock - board.lastPrune > 1 {
             board.lastPrune = board.clock
-            board.attachments = board.attachments.filter { board.clock - $0.value.seen < 1 }
+            let clock = board.clock
+            board.attachments = board.attachments.filter { clock - $0.value.seen < 1 }
+            if board.hasActiveAttachment {
+                board.recomputeActiveState()
+            }
         }
     }
 
@@ -289,11 +321,13 @@ extension ListBouncyAnimator: ListRowAnimator {
     /// screen's springs for a frame, and keeping the displacement is that
     /// repair without the pop.
     func attach(at slotY: CGFloat, key: Int) -> CGFloat {
-        var attachment = board.attachments[key] ?? .init(anchorY: slotY, seen: board.clock)
-        attachment.anchorY = slotY
-        attachment.seen = board.clock
-        board.attachments[key] = attachment
-        return attachment.displacement
+        if let index = board.attachments.index(forKey: key) {
+            board.attachments.values[index].anchorY = slotY
+            board.attachments.values[index].seen = board.clock
+            return board.attachments.values[index].displacement
+        }
+        board.attachments[key] = .init(anchorY: slotY, seen: board.clock)
+        return 0
     }
 
     /// Moves the stored anchors with the content coordinate space.
@@ -302,13 +336,17 @@ extension ListBouncyAnimator: ListRowAnimator {
     /// visible motion. The rows do not move, but the space they are addressed
     /// in does, and every anchor is a coordinate in it.
     public mutating func rebase(byContentOffset delta: CGFloat) {
-        for key in board.attachments.keys {
-            board.attachments[key]?.anchorY += delta
+        guard delta != 0, !board.attachments.isEmpty else { return }
+        var index = board.attachments.startIndex
+        while index < board.attachments.endIndex {
+            board.attachments.values[index].anchorY += delta
+            board.attachments.formIndex(after: &index)
         }
     }
 
     public mutating func reset() {
         board.attachments.removeAll()
+        board.hasActiveAttachment = false
     }
 }
 
@@ -318,6 +356,9 @@ extension ListBouncyAnimator: ListRowAnimatorOwnedState {
     }
 
     func forgetRow(mountID: Int) {
-        board.attachments[mountID] = nil
+        guard let removed = board.attachments.removeValue(forKey: mountID) else { return }
+        if board.hasActiveAttachment, board.isActive(removed) {
+            board.recomputeActiveState()
+        }
     }
 }

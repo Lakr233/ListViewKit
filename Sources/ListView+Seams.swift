@@ -191,7 +191,9 @@ extension ListView {
 
     /// Puts back what `view` asked for at once: its mount is ending.
     final func stopUnfolding(_ view: ListRowView) {
-        guard let unfolding = unfoldingRows.removeValue(forKey: view.mountID) else { return }
+        guard !unfoldingRows.isEmpty,
+              let unfolding = unfoldingRows.removeValue(forKey: view.mountID)
+        else { return }
         setRowClipsToBounds(unfolding.clipped, on: view)
     }
 }

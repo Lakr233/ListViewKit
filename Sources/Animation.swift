@@ -56,8 +56,25 @@ let listAnimationDuration: TimeInterval = 0.5
     /// flight is a different operation, and conflating the two would kill a
     /// running reorder on the next layout pass.
     @MainActor
+    private var isInsideWithoutListAnimation = false
+
+    @MainActor
     func withoutListAnimation(_ body: () -> Void) {
+        if isInsideWithoutListAnimation, !UIView.areAnimationsEnabled {
+            body()
+            return
+        }
+        let wasInside = isInsideWithoutListAnimation
+        isInsideWithoutListAnimation = true
+        defer { isInsideWithoutListAnimation = wasInside }
         UIView.performWithoutAnimation(body)
+    }
+
+    /// Lightweight suppression for pure infrastructure geometry writes that
+    /// never invoke caller code. On UIKit this forwards to ``withoutListAnimation``.
+    @MainActor
+    func withoutImplicitAnimation(_ body: () -> Void) {
+        withoutListAnimation(body)
     }
 
     /// Puts a view at `frame` without animating.
@@ -108,8 +125,13 @@ let listAnimationDuration: TimeInterval = 0.5
 
     @MainActor
     private func applyRowGeometry(_ frame: CGRect, on view: ListRowView) {
-        view.bounds.size = frame.size
-        view.center = CGPoint(x: frame.midX, y: frame.midY)
+        if view.bounds.size != frame.size {
+            view.bounds.size = frame.size
+        }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        if view.center != center {
+            view.center = center
+        }
     }
 
     /// Shows a row `dy` away from where the list placed it.
@@ -217,12 +239,38 @@ let listAnimationDuration: TimeInterval = 0.5
     /// running reorder on the next layout pass.
     @MainActor
     func withoutListAnimation(_ body: () -> Void) {
+        let current = NSAnimationContext.current
+        if !current.allowsImplicitAnimation, current.duration == 0, CATransaction.disableActions() {
+            body()
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
             CATransaction.setDisableActions(true)
             body()
         }
+    }
+
+    /// Lightweight suppression for pure infrastructure writes (bounds origin,
+    /// row frames, presentation offsets) that never invoke caller `.animator()`
+    /// proxies. When no ambient implicit animation context is open, disabling
+    /// Core Animation actions on the current transaction avoids allocating and
+    /// pushing an `NSAnimationContext` group on every frame.
+    @MainActor
+    func withoutImplicitAnimation(_ body: () -> Void) {
+        if !NSAnimationContext.current.allowsImplicitAnimation {
+            if CATransaction.disableActions() {
+                body()
+                return
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            body()
+            CATransaction.commit()
+            return
+        }
+        withoutListAnimation(body)
     }
 
     /// Puts a view at `frame` without animating.
@@ -232,7 +280,15 @@ let listAnimationDuration: TimeInterval = 0.5
     /// at the origin; neither is a position to travel from.
     @MainActor
     func placeView(_ frame: CGRect, on view: NSView) {
-        withoutListAnimation { view.frame = frame }
+        let current = view.frame
+        guard current != frame else { return }
+        withoutImplicitAnimation {
+            if current.size == frame.size {
+                view.setFrameOrigin(frame.origin)
+            } else {
+                view.frame = frame
+            }
+        }
     }
 
     /// Drops any list animation still attached to a row.
@@ -274,7 +330,13 @@ let listAnimationDuration: TimeInterval = 0.5
     func setRowPresentationOffset(_ dy: CGFloat, on view: ListRowView) {
         guard view.presentationOffset != dy else { return }
         view.presentationOffset = dy
-        view.frame = presentedFrame(for: view, placedAt: view.placedFrame)
+        let placed = view.placedFrame
+        let origin = CGPoint(x: placed.minX, y: placed.minY + dy)
+        if view.frame.size == placed.size {
+            view.setFrameOrigin(origin)
+        } else {
+            view.frame = CGRect(origin: origin, size: placed.size)
+        }
     }
 
     /// Moves a row to its new frame, adding the slide to whatever is already in

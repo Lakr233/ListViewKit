@@ -4,6 +4,7 @@
 //
 
 import DisplayLink
+import QuartzCore
 
 #if canImport(UIKit)
     import UIKit
@@ -42,6 +43,8 @@ import DisplayLink
 
         /// See ``suppressAutoScroll()``.
         public private(set) var isAutoScrollSuppressed = false
+        final var autoScrollSuppressionDeadline: CFTimeInterval = 0
+        final var autoScrollSuppressionTimer: Timer?
 
         /// The viewport size the previous layout pass ran against. Offsets
         /// route through layout too, so a resize is only recognisable by
@@ -273,6 +276,10 @@ import DisplayLink
         /// must call `super` and should stay cheap.
         open func cancelCurrentScrolling() {
             scrollingSerial &+= 1
+            guard scrollingDisplayLink != nil
+                || scrollingTarget != nil
+                || !scrollingContext.completed
+            else { return }
             let currentContentOffset = contentOffset
             scrollingContext.setCurrent(
                 .init(x: currentContentOffset.x, y: currentContentOffset.y),
@@ -482,6 +489,10 @@ import DisplayLink
         /// `ListView` settles its row animator here; a subclass of it must
         /// call `super`.
         open func windowDidChange() {}
+
+        final func addRowSubview(_ view: UIView) {
+            addSubview(view)
+        }
     }
 
 #elseif canImport(AppKit)
@@ -577,7 +588,7 @@ import DisplayLink
         weak var owner: ListScrollView?
         weak var overlay: ListScrollerOverlay?
 
-        override class var isCompatibleWithOverlayScrollers: Bool {
+        nonisolated override class var isCompatibleWithOverlayScrollers: Bool {
             self == ListOverlayScroller.self
         }
 
@@ -593,7 +604,7 @@ import DisplayLink
     }
 
     private final class ListScrollerDocumentView: NSView {
-        override var isFlipped: Bool { true }
+        nonisolated override var isFlipped: Bool { true }
     }
 
     private final class ListScrollerOverlay: NSScrollView {
@@ -602,6 +613,24 @@ import DisplayLink
         /// True only while NSScroller itself owns a mouse interaction. Wheel
         /// observation must never feed the driver's private offset back into the list.
         var isHandlingScrollerInteraction = false
+        /// Set whenever geometry inputs changed and `NSScrollView.layout()`
+        /// genuinely needs to tile. Pure scroll frames only reposition the
+        /// overlay's origin and update the clip view, so re-tiling on every
+        /// frame is pure waste.
+        var needsGeometryLayout = true
+        private var lastLaidOutSize: CGSize = .zero
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            needsGeometryLayout = true
+        }
+
+        override func layout() {
+            guard needsGeometryLayout || frame.size != lastLaidOutSize else { return }
+            lastLaidOutSize = frame.size
+            needsGeometryLayout = false
+            super.layout()
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             guard !isHidden, let hitView = super.hitTest(point),
@@ -670,7 +699,7 @@ import DisplayLink
         // Members that are not open are `final`, so the list's calls into
         // them stay direct now that `ListView` is open. See `ListView`.
 
-        override open var isFlipped: Bool {
+        nonisolated override open var isFlipped: Bool {
             true
         }
 
@@ -786,6 +815,17 @@ import DisplayLink
         private final let scrollerOverlay = ListScrollerOverlay(frame: .zero)
         private final let scrollerDocumentView = ListScrollerDocumentView(frame: .zero)
         private final var _isVerticalScrollerTracking = false
+        private final var isAddingRowSubview = false
+        private final var lastScrollerFlashAt: CFTimeInterval = 0
+        private static let overlayEndpointInset: CGFloat = ceil(NSScroller.scrollerWidth(
+            for: .regular,
+            scrollerStyle: .overlay
+        ) / 2)
+        /// Minimum interval between programmatic `flashScrollers()` calls while
+        /// continuously scrolling. AppKit keeps an overlay scroller visible for
+        /// ~0.8s after each flash, so coalescing avoids cancelling and
+        /// recreating CoreFoundation's hide timer 120 times per second.
+        private static let scrollerFlashCoalesceInterval: CFTimeInterval = 0.25
 
         /// Everything ``applyScrollerGeometry(_:)`` reads. Re-tiling an
         /// `NSScrollView` walks the view tree, re-runs Auto Layout, and
@@ -843,6 +883,8 @@ import DisplayLink
 
         /// See ``suppressAutoScroll()``.
         public private(set) var isAutoScrollSuppressed = false
+        final var autoScrollSuppressionDeadline: CFTimeInterval = 0
+        final var autoScrollSuppressionTimer: Timer?
 
         /// The viewport size the previous layout pass ran against. Offsets
         /// route through layout too, so a resize is only recognisable by
@@ -887,9 +929,7 @@ import DisplayLink
             get { _contentSize }
             set {
                 if _contentSize != newValue {
-                    let currentOffset = contentOffset
                     _contentSize = newValue
-                    applyContentOffset(currentOffset)
                     needsLayout = true
                 }
                 reconcileOffsetWithContentSize()
@@ -915,6 +955,10 @@ import DisplayLink
             scrollerOverlay.borderType = .noBorder
             scrollerOverlay.drawsBackground = false
             scrollerOverlay.contentView.drawsBackground = false
+            scrollerOverlay.automaticallyAdjustsContentInsets = false
+            scrollerOverlay.contentView.automaticallyAdjustsContentInsets = false
+            scrollerOverlay.postsFrameChangedNotifications = false
+            scrollerOverlay.postsBoundsChangedNotifications = false
             scrollerOverlay.hasHorizontalScroller = false
             scrollerOverlay.hasVerticalScroller = true
             scrollerOverlay.verticalScrollElasticity = .allowed
@@ -1028,8 +1072,24 @@ import DisplayLink
 
         override open func didAddSubview(_ subview: NSView) {
             super.didAddSubview(subview)
-            guard subview !== scrollerOverlay, scrollerOverlay.superview === self else { return }
+            guard !isAddingRowSubview,
+                  subview !== scrollerOverlay,
+                  scrollerOverlay.superview === self
+            else { return }
             addSubview(scrollerOverlay, positioned: .above, relativeTo: subview)
+        }
+
+        /// Inserts a row subview directly beneath ``scrollerOverlay`` so the
+        /// overlay stays topmost without bridging `subviews` or re-adding the
+        /// overlay on every row mount.
+        final func addRowSubview(_ view: NSView) {
+            if scrollerOverlay.superview === self {
+                isAddingRowSubview = true
+                addSubview(view, positioned: .below, relativeTo: scrollerOverlay)
+                isAddingRowSubview = false
+            } else {
+                addSubview(view)
+            }
         }
 
         final func isContentOffsetWithinBounds(offset: CGPoint) -> Bool {
@@ -1059,36 +1119,52 @@ import DisplayLink
                 && scrollableRange > 0
                 && bounds.height > 0
 
-            // NSScrollView already applies its own safe area when tiling the
-            // scroller, so only the remainder is ours to add.
-            let endpointInset = ceil(NSScroller.scrollerWidth(
-                for: .regular,
-                scrollerStyle: .overlay
-            ) / 2)
-            let safeAreaInsets = scrollerOverlay.safeAreaInsets
+            // Fast path when the indicator is hidden and already laid out at
+            // this bounds size: skip KVO-backed safe-area queries and overlay
+            // synchronization completely.
+            if !showsScroller,
+               let applied = appliedScrollerGeometry,
+               !applied.showsScroller,
+               applied.boundsSize == bounds.size
+            {
+                return
+            }
+
+            // With `automaticallyAdjustsContentInsets` disabled on the overlay,
+            // AppKit no longer shifts the scroller for the window safe area,
+            // so we apply the larger of the endpoint padding and the safe area
+            // inset directly.
+            let endpointInset = Self.overlayEndpointInset
+            let safeAreaInsets = safeAreaInsets
             let geometry = ScrollerGeometry(
                 boundsSize: bounds.size,
                 scrollableRange: showsScroller ? scrollableRange : 0,
                 showsScroller: showsScroller,
                 knobEndpointInsets: (
-                    top: max(0, endpointInset - safeAreaInsets.top),
-                    bottom: max(0, endpointInset - safeAreaInsets.bottom)
+                    top: max(endpointInset, safeAreaInsets.top),
+                    bottom: max(endpointInset, safeAreaInsets.bottom)
                 )
             )
             if geometry != appliedScrollerGeometry {
+                let previous = appliedScrollerGeometry
                 appliedScrollerGeometry = geometry
                 scrollerGeometryPassCount &+= 1
-                applyScrollerGeometry(geometry)
+                applyScrollerGeometry(geometry, previous: previous)
             }
 
             let placement = (origin: bounds.origin, knobOffsetY: contentOffset.y - minOffset)
             guard showsScroller else { return }
             if let applied = appliedScrollerPlacement, applied == placement { return }
+            let isInitialPlacement = appliedScrollerPlacement == nil
             appliedScrollerPlacement = placement
             // Scrolling moves the bounds origin, and the overlay is chrome
             // rather than content, so it has to be dragged back. Moving the
             // origin does not re-tile the way resizing does.
-            scrollerOverlay.setFrameOrigin(placement.origin)
+            withoutImplicitAnimation {
+                if scrollerOverlay.frame.origin != placement.origin {
+                    scrollerOverlay.setFrameOrigin(placement.origin)
+                }
+            }
             // Overscroll is owned by the rubber-band animation; leaving the knob
             // where it is matches AppKit's own behaviour at the edges.
             if placement.knobOffsetY >= 0, placement.knobOffsetY <= scrollableRange {
@@ -1098,21 +1174,55 @@ import DisplayLink
                 scrollerOverlay.isSynchronizing = false
             }
             // Wheel events reach the overlay directly and AppKit flashes it
-            // itself; this covers programmatic and compensated motion.
-            scrollerOverlay.flashScrollers()
+            // itself; this covers programmatic and compensated motion,
+            // throttled so continuous scrolling does not recreate the hide
+            // timer on every frame.
+            let now = CACurrentMediaTime()
+            if isInitialPlacement || now - lastScrollerFlashAt >= Self.scrollerFlashCoalesceInterval {
+                lastScrollerFlashAt = now
+                scrollerOverlay.flashScrollers()
+            }
         }
 
         /// Re-tiles the overlay. Expensive, and correct only for the inputs
         /// captured in ``ScrollerGeometry``.
-        private final func applyScrollerGeometry(_ geometry: ScrollerGeometry) {
+        private final func applyScrollerGeometry(_ geometry: ScrollerGeometry, previous: ScrollerGeometry?) {
+            // Fast path when only the scrollable range changed (e.g. deferred
+            // row measurement growing/shrinking content while scrolling): the
+            // overlay frame, visibility and insets are unchanged, so resizing
+            // the document view and reflecting it updates `knobProportion`
+            // without running three subtree layouts and two full tiles.
+            if let previous,
+               previous.showsScroller,
+               geometry.showsScroller,
+               previous.boundsSize == geometry.boundsSize,
+               previous.knobEndpointInsets == geometry.knobEndpointInsets
+            {
+                withoutImplicitAnimation {
+                    let viewportSize = scrollerOverlay.contentSize
+                    let targetSize = CGSize(
+                        width: max(1, viewportSize.width),
+                        height: max(viewportSize.height, geometry.scrollableRange + viewportSize.height)
+                    )
+                    if scrollerDocumentView.frame.size != targetSize {
+                        scrollerDocumentView.setFrameSize(targetSize)
+                    }
+                    scrollerOverlay.isSynchronizing = true
+                    scrollerOverlay.reflectScrolledClipView(scrollerOverlay.contentView)
+                    scrollerOverlay.isSynchronizing = false
+                }
+                appliedScrollerPlacement = nil
+                return
+            }
+
             // List updates may run inside an implicit AppKit animation context.
             // The overlay is infrastructure, not list content: keep its geometry
             // current even while hidden and never interpolate it into position.
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
-                context.allowsImplicitAnimation = false
-
-                scrollerOverlay.frame = bounds
+            withoutListAnimation {
+                scrollerOverlay.needsGeometryLayout = true
+                if scrollerOverlay.frame != bounds {
+                    scrollerOverlay.frame = bounds
+                }
                 scrollerOverlay.scrollerStyle = .overlay
                 // Autohiding follows the system preference while a knob is
                 // live. A hidden overlay pins it off so AppKit cannot fade
@@ -1139,6 +1249,7 @@ import DisplayLink
                     )
                 )
                 scrollerOverlay.tile()
+                scrollerOverlay.needsGeometryLayout = true
                 scrollerOverlay.layoutSubtreeIfNeeded()
 
                 // AppKit places the scroller against the track it knew about
@@ -1146,6 +1257,7 @@ import DisplayLink
                 scrollerOverlay.isHidden = !geometry.showsScroller
                 guard geometry.showsScroller else { return }
                 scrollerOverlay.tile()
+                scrollerOverlay.needsGeometryLayout = true
                 scrollerOverlay.layoutSubtreeIfNeeded()
             }
             // The knob has to be re-placed against the new track.
@@ -1648,6 +1760,14 @@ import DisplayLink
         /// must call `super` and should stay cheap.
         open func cancelCurrentScrolling() {
             scrollingSerial &+= 1
+            guard scrollingDisplayLink != nil
+                || scrollingTarget != nil
+                || _isBouncing
+                || _rubberBandAnimation != nil
+                || _momentumAnimation != nil
+                || _scrollAnimationIsExcludedFromTravel
+                || !scrollingContext.completed
+            else { return }
             let currentContentOffset = contentOffset
             scrollingContext.setCurrent(
                 .init(x: currentContentOffset.x, y: currentContentOffset.y),
@@ -1680,7 +1800,7 @@ import DisplayLink
             // argument it is not travel a row animator may spring on.
             scrollLedger.exclude(dy)
             _contentOffset.y += dy
-            withoutListAnimation { setBoundsOrigin(_contentOffset) }
+            withoutImplicitAnimation { setBoundsOrigin(_contentOffset) }
             needsLayout = true
             _trackingRawOffsetY += dy
             _momentumAnimation?.initialOffset.y += dy
@@ -1833,7 +1953,7 @@ import DisplayLink
         /// suppression never touches; the open setter is left alone, since
         /// animating that one is a fair thing for a host to ask for.
         private final func applyContentOffset(_ contentOffset: CGPoint) {
-            withoutListAnimation { self.contentOffset = contentOffset }
+            withoutImplicitAnimation { self.contentOffset = contentOffset }
         }
     }
 
@@ -1878,20 +1998,32 @@ extension ListScrollView {
     /// while the drag is in progress.
     func suppressAutoScroll() {
         isAutoScrollSuppressed = true
-        NSObject.cancelPreviousPerformRequests(
-            withTarget: self,
-            selector: #selector(endAutoScrollSuppression),
-            object: nil
-        )
-        perform(
-            #selector(endAutoScrollSuppression),
-            with: nil,
-            afterDelay: Self.autoScrollSuppressionWindow,
-            inModes: [.common]
-        )
+        autoScrollSuppressionDeadline = CACurrentMediaTime() + Self.autoScrollSuppressionWindow
+        guard autoScrollSuppressionTimer == nil else { return }
+        scheduleAutoScrollSuppressionTimer(delay: Self.autoScrollSuppressionWindow)
     }
 
-    @objc private func endAutoScrollSuppression() {
+    private func scheduleAutoScrollSuppressionTimer(delay: TimeInterval) {
+        let timer = Timer(timeInterval: max(0.001, delay), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleAutoScrollSuppressionTimer()
+            }
+        }
+        autoScrollSuppressionTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func handleAutoScrollSuppressionTimer() {
+        autoScrollSuppressionTimer = nil
+        let remaining = autoScrollSuppressionDeadline - CACurrentMediaTime()
+        if remaining > 0.001 {
+            scheduleAutoScrollSuppressionTimer(delay: remaining)
+            return
+        }
+        endAutoScrollSuppression()
+    }
+
+    private func endAutoScrollSuppression() {
         isAutoScrollSuppressed = false
         // An offset the content left outside its bounds while this was set
         // still has to be clamped: ``reconcileOffsetWithContentSize`` only ever

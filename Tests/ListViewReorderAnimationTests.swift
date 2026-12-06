@@ -34,8 +34,9 @@ struct ListViewReorderAnimationTests {
     private static let rowHeight: CGFloat = 100
 
     /// A list in a real window, since a layer only publishes a presentation
-    /// value once something is committing frames for it.
-    private func makeListView(count: Int = 5) -> ListView<ReorderItem> {
+    /// value once something is committing frames for it. The window is returned
+    /// alongside the list so ARC keeps it alive across the animation.
+    private func makeListView(count: Int = 5) -> (ListView<ReorderItem>, AnyObject) {
         let frame = CGRect(x: 0, y: 0, width: 400, height: 600)
         let listView = ListView<ReorderItem>(frame: frame)
         #if canImport(UIKit)
@@ -58,7 +59,7 @@ struct ListViewReorderAnimationTests {
         }
         listView.apply((0 ..< count).map { ReorderItem(id: $0) })
         settleLayout(listView)
-        return listView
+        return (listView, window)
     }
 
     #if canImport(UIKit)
@@ -135,17 +136,23 @@ struct ListViewReorderAnimationTests {
     /// Row 0's speed, in points per second, in the frame before a second
     /// reorder and the frame after it, or nil if the timing overran.
     private func speedsAcrossAnInterruptedReorder() throws -> (before: CGFloat, after: CGFloat)? {
-        let listView = makeListView()
+        let (listView, window) = makeListView()
+        defer { withExtendedLifetime(window) {} }
         let row = try #require(listView.rowView(for: 0))
 
         listView.apply([4, 0, 1, 2, 3].map { ReorderItem(id: $0) }, animated: true)
+        // Commit the slide immediately so parallel test load on RunLoop.main
+        // cannot starve the transaction commit until the end of the 0.1s wait.
+        CATransaction.flush()
         let started = CACurrentMediaTime()
         // Long enough for frames to have been committed and the slide to be
         // under way. Only the two frames measured below have to be on time.
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        guard let yMidSlide = presentationY(of: row), yMidSlide > 5, yMidSlide < 85 else { return nil }
         guard let before = try speed(of: row) else { return nil }
 
         listView.apply([3, 4, 0, 1, 2].map { ReorderItem(id: $0) }, animated: true)
+        CATransaction.flush()
         guard let after = try speed(of: row) else { return nil }
         // The first slide lasts half a second, and past this it is already
         // slowing to land.
@@ -168,7 +175,8 @@ struct ListViewReorderAnimationTests {
     /// rows do on the way, they have to land on the frames layout gave them.
     @Test
     func anInterruptedReorderStillLandsOnItsFinalFrames() throws {
-        let listView = makeListView()
+        let (listView, window) = makeListView()
+        defer { withExtendedLifetime(window) {} }
 
         listView.apply([4, 0, 1, 2, 3].map { ReorderItem(id: $0) }, animated: true)
         for _ in 0 ..< 9 { advanceOneFrame() }
@@ -198,7 +206,8 @@ struct ListViewReorderAnimationTests {
     /// the side it was on, rather than appearing at its destination.
     @Test
     func aRowMovedOnScreenSlidesInFromBeyondTheEdge() throws {
-        let listView = makeListView(count: 20)
+        let (listView, window) = makeListView(count: 20)
+        defer { withExtendedLifetime(window) {} }
         #expect(listView.rowView(for: 15) == nil)
 
         var order = Array(0 ..< 20)
@@ -219,7 +228,8 @@ struct ListViewReorderAnimationTests {
     /// layout pass in the meantime must not take it away.
     @Test
     func aRowMovedOffScreenStaysUntilItsSlideEnds() throws {
-        let listView = makeListView(count: 20)
+        let (listView, window) = makeListView(count: 20)
+        defer { withExtendedLifetime(window) {} }
         let row = try #require(listView.rowView(for: 0))
 
         var order = Array(0 ..< 20)

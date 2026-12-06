@@ -135,10 +135,22 @@ extension ListView {
     /// it stands outside the mounted area, it will after this layout, and no
     /// animation is still showing it.
     final func isKeptOnlyForPreparation(_ view: ListRowView, at index: Int, identifier: Item.ID) -> Bool {
-        guard isPreparing, heldRows[identifier] == nil else { return false }
-        let mounted = mountRect
-        guard let frame = rowLayout.frame(for: index), !frame.intersects(mounted) else { return false }
-        return !view.placedFrame.offsetBy(dx: 0, dy: -topInset).intersects(mounted)
+        isKeptOnlyForPreparation(view, at: index, identifier: identifier, mounted: mountRect)
+    }
+
+    final func isKeptOnlyForPreparation(
+        _ view: ListRowView,
+        at index: Int,
+        identifier: Item.ID,
+        mounted: CGRect
+    ) -> Bool {
+        guard isPreparing else { return false }
+        if !heldRows.isEmpty, heldRows[identifier] != nil { return false }
+        // Check the already-stored placement first in O(1); visible rows
+        // reject here without querying the Fenwick tree.
+        guard !view.placedFrame.offsetBy(dx: 0, dy: -topInset).intersects(mounted) else { return false }
+        guard let frame = rowLayout.frame(for: index) else { return false }
+        return !frame.intersects(mounted)
     }
 
     // MARK: - Travel
@@ -290,6 +302,7 @@ extension ListView {
         preparationChangedAt.removeAll()
         preparationSlices.removeAll()
         preparationReach = (0, 0)
+        removeUnusedRowsFromSuperview()
     }
 
     /// The most slices a row is given before it is mounted regardless, so a
@@ -300,6 +313,7 @@ extension ListView {
     /// The registration whose ``ListRow/prepare(_:)`` the row at `index` is
     /// still owed a call of, or nil when it has none or is done.
     private final func registrationOwedASlice(at index: Int) -> Int? {
+        guard hasAnyPrepareHandler else { return nil }
         let item = items[index]
         guard (preparationSlices[item.id] ?? 0) < Self.mostPreparationSlices,
               let registrationIndex = registrationIndex(for: item),
@@ -322,7 +336,12 @@ extension ListView {
         isPreparationScheduled = false
         preparationPassCount &+= 1
         // A pass reached from inside a layout would mount under it.
-        guard isPreparationEnabled, layoutContentDepth == 0 else { return }
+        guard isPreparationEnabled, layoutContentDepth == 0 else {
+            if layoutContentDepth == 0 {
+                removeUnusedRowsFromSuperview()
+            }
+            return
+        }
 
         // The width has to be current first, as for any measurement.
         rowLayout.prepareForLayout()
@@ -333,17 +352,19 @@ extension ListView {
         }
 
         let deadline = now + (isTravelling(now: now) ? preparationBudget.travelling : preparationBudget.resting)
-        var measuredAny = false
+        var measuredChangedAny = false
         var mountedAny = false
         var outlook = preparationOutlook(now: now)
         while let step = outlook.step {
             switch step {
             case let .measure(index):
-                let dy = rowLayout.measureRow(at: index, anchoredAt: viewportRect)
+                let (dy, heightChanged) = rowLayout.measureRow(at: index, anchoredAt: viewportRect)
                 if dy != 0 {
                     compensateScrollOffset(by: dy)
                 }
-                measuredAny = true
+                if heightChanged || dy != 0 {
+                    measuredChangedAny = true
+                }
             case let .slice(index, registrationIndex):
                 let item = items[index]
                 let given = preparationSlices[item.id] ?? 0
@@ -357,10 +378,12 @@ extension ListView {
                 }
             case let .mount(index):
                 let identifier = items[index].id
-                ensureRowView(at: index)
-                // Laid out here rather than left to the commit, so what the
-                // row costs is spent, and counted, inside this step.
-                settleNewlyPlacedRows()
+                withoutImplicitAnimation {
+                    ensureRowView(at: index)
+                    // Laid out here rather than left to the commit, so what the
+                    // row costs is spent, and counted, inside this step.
+                    settleNewlyPlacedRows()
+                }
                 if visibleRows[identifier] == nil {
                     // Nothing mounted it. Asked again later rather than at
                     // once, or the pass would spin on it.
@@ -375,7 +398,11 @@ extension ListView {
             if now >= deadline { break }
         }
 
-        if measuredAny {
+        // Detach any recycled rows from the preceding layout pass that this
+        // preparation pass did not reclaim.
+        removeUnusedRowsFromSuperview()
+
+        if measuredChangedAny {
             // Rows already mounted past the measured one have moved.
             contentSize = supposedContentSize
             requestLayout()
@@ -412,7 +439,7 @@ extension ListView {
         // around a pass. A row mounted now would stand at its place at once
         // beside rows still on their way, and its step would land in the
         // frames of that animation.
-        if let lastRelease = heldRows.values.max(), lastRelease > now {
+        if !heldRows.isEmpty, let lastRelease = heldRows.values.max(), lastRelease > now {
             outlook.retry(after: lastRelease - now)
             return outlook
         }
@@ -439,6 +466,9 @@ extension ListView {
             for index in indices {
                 let item = items[index]
                 if visibleRows[item.id] != nil { continue }
+                if !rowLayout.isPending(at: index), rowLayout.height(at: index) == 0 {
+                    continue
+                }
                 if let changedAt = preparationChangedAt[item.id] {
                     let wait = Self.preparationQuietPeriod - (now - changedAt)
                     if wait > 0 {
@@ -446,44 +476,64 @@ extension ListView {
                         continue
                     }
                 }
-                // Last, because it runs the caller's conditions.
-                if registrationIndex(for: item) == nil { continue }
+                // Last, because it runs the caller's conditions. When an
+                // unconditional catch-all registration exists, every item is
+                // claimed without evaluating any predicate.
+                if !hasUnconditionalRegistration, registrationIndex(for: item) == nil { continue }
                 return index
             }
             return nil
         }
 
-        let below = target.maxY > mounted.maxY
-            ? nearest(in: rowLayout.indices(intersecting: CGRect(
+        func nearestBelow() -> Int? {
+            guard target.maxY > mounted.maxY else { return nil }
+            return nearest(in: rowLayout.indices(intersecting: CGRect(
                 x: 0, y: mounted.maxY, width: 1, height: target.maxY - mounted.maxY
             )))
-            : nil
-        let above = target.minY < mounted.minY
-            ? nearest(in: rowLayout.indices(intersecting: CGRect(
+        }
+
+        func nearestAbove() -> Int? {
+            guard target.minY < mounted.minY else { return nil }
+            return nearest(in: rowLayout.indices(intersecting: CGRect(
                 x: 0, y: target.minY, width: 1, height: mounted.minY - target.minY
             )).reversed())
-            : nil
+        }
 
         let chosen: Int?
-        switch (below, above) {
-        case (nil, nil):
-            chosen = nil
-        case let (below?, above?) where preparationHeading == 0:
-            // No travel seen yet: whichever is nearer.
-            let distanceBelow = (rowLayout.frame(for: below)?.minY ?? mounted.maxY) - mounted.maxY
-            let distanceAbove = mounted.minY - (rowLayout.frame(for: above)?.maxY ?? mounted.minY)
-            chosen = distanceBelow <= distanceAbove ? below : above
-        default:
-            let ahead = preparationHeading < 0 ? above : below
-            let behind = preparationHeading < 0 ? below : above
+        if preparationHeading == 0 {
+            let below = nearestBelow()
+            let above = nearestAbove()
+            switch (below, above) {
+            case (nil, nil):
+                chosen = nil
+            case let (below?, above?):
+                // No travel seen yet: whichever is nearer.
+                let distanceBelow = (rowLayout.frame(for: below)?.minY ?? mounted.maxY) - mounted.maxY
+                let distanceAbove = mounted.minY - (rowLayout.frame(for: above)?.maxY ?? mounted.minY)
+                chosen = distanceBelow <= distanceAbove ? below : above
+            case let (below?, nil):
+                chosen = below
+            case let (nil, above?):
+                chosen = above
+            }
+        } else {
+            // Check only the side we are heading toward first; skip scanning
+            // the trailing side completely when work exists ahead or while
+            // travelling.
+            let ahead = preparationHeading < 0 ? nearestAbove() : nearestBelow()
             if let ahead {
                 chosen = ahead
-            } else if travelling, preparationHeading != 0 {
-                // The side being left can wait for the scroll to end.
+            } else if travelling {
                 chosen = nil
-                outlook.retry(after: Self.preparationTravelWindow)
+                // Only wake to prepare the trailing side if there is actually
+                // a range behind the viewport.
+                if (preparationHeading < 0 && target.maxY > mounted.maxY)
+                    || (preparationHeading > 0 && target.minY < mounted.minY)
+                {
+                    outlook.retry(after: Self.preparationTravelWindow)
+                }
             } else {
-                chosen = behind
+                chosen = preparationHeading < 0 ? nearestBelow() : nearestAbove()
             }
         }
         if let chosen {

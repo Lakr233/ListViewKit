@@ -46,21 +46,26 @@ struct ListLayoutEngine {
     /// Fenwick tree over `rows`, one-based. `tree[i]` sums the rows in
     /// `(i - lowbit(i), i]`, and `tree[0]` is unused padding.
     private var tree: [Sums] = [Sums()]
+    /// Cached sum across every row, kept in sync by every write so layout
+    /// passes read `totalHeight` and `hasPendingRows` in O(1) without walking
+    /// the tree. Every row height is an exact integer point value, so addition
+    /// and subtraction stay bit-identical to a Fenwick prefix sum.
+    private(set) var totalHeight: CGFloat = 0
+    private(set) var pendingCount: Int = 0
 
     init() {}
 
     // MARK: - Reading
 
     var count: Int { rows.count }
-    var totalHeight: CGFloat { prefix(rows.count).height }
-    var pendingCount: Int { prefix(rows.count).pending }
     var hasPendingRows: Bool { pendingCount > 0 }
 
     func height(at index: Int) -> CGFloat { rows[index].height }
     func isPending(at index: Int) -> Bool { rows[index].isPending }
 
     func pendingCount(in range: Range<Int>) -> Int {
-        prefix(range.upperBound).pending - prefix(range.lowerBound).pending
+        guard pendingCount > 0, !range.isEmpty else { return 0 }
+        return prefix(range.upperBound).pending - prefix(range.lowerBound).pending
     }
 
     /// Distance from the top of the list to the top of `index`.
@@ -85,11 +90,34 @@ struct ListLayoutEngine {
 
     /// The contiguous span of rows overlapping
     /// `[yRange.lowerBound, yRange.upperBound)`.
+    ///
+    /// Finds the starting row and its top edge in a single Fenwick descent,
+    /// avoiding a second prefix walk for `offset(at: start)`.
     func indices(in yRange: Range<CGFloat>) -> Range<Int> {
-        guard let start = index(atOffset: yRange.lowerBound) else { return 0 ..< 0 }
-        var edge = offset(at: start)
-        // `index(atOffset:)` clamps, so a range wholly past the content lands
-        // on the last row without overlapping it.
+        guard !rows.isEmpty else { return 0 ..< 0 }
+        var position = 0
+        var remaining = yRange.lowerBound
+        var edge: CGFloat = 0
+        var step = highestStep
+        while step > 0 {
+            let probe = position + step
+            if probe < tree.count, tree[probe].height <= remaining {
+                let block = tree[probe].height
+                remaining -= block
+                edge += block
+                position = probe
+            }
+            step >>= 1
+        }
+        let start: Int
+        if position >= rows.count {
+            start = rows.count - 1
+            edge -= rows[start].height
+        } else {
+            start = position
+        }
+        // The descent clamps past the content onto the last row; confirm it
+        // actually overlaps the requested range.
         guard edge < yRange.upperBound, edge + rows[start].height > yRange.lowerBound else {
             return 0 ..< 0
         }
@@ -130,6 +158,8 @@ struct ListLayoutEngine {
     mutating func reset(_ newRows: [Row]) {
         rows = newRows
         tree = Array(repeating: Sums(), count: rows.count + 1)
+        totalHeight = 0
+        pendingCount = 0
         buildNodes(after: 0)
     }
 
@@ -162,16 +192,20 @@ struct ListLayoutEngine {
         add(height: row.height, pending: row.isPending ? 1 : 0, at: index)
     }
 
-    /// Records a measurement, clearing the row's pending flag.
-    mutating func setHeight(_ height: CGFloat, at index: Int) {
+    /// Records a measurement, clearing the row's pending flag. Returns whether
+    /// the normalized height actually changed.
+    @discardableResult
+    mutating func setHeight(_ height: CGFloat, at index: Int) -> Bool {
         let previous = rows[index]
         let measured = Row(height: height, isPending: false)
         rows[index] = measured
+        let heightDelta = measured.height - previous.height
         add(
-            height: measured.height - previous.height,
+            height: heightDelta,
             pending: previous.isPending ? -1 : 0,
             at: index
         )
+        return heightDelta != 0
     }
 
     /// Marks a measured row as needing measurement again, keeping its current
@@ -196,6 +230,7 @@ struct ListLayoutEngine {
         for node in tree.indices.dropFirst() {
             tree[node].pending = lowbit(node)
         }
+        pendingCount = rows.count
     }
 
     // MARK: - Fenwick
@@ -234,12 +269,20 @@ struct ListLayoutEngine {
             fold(node)
             node -= lowbit(node)
         }
+        var addedHeight: CGFloat = 0
+        var addedPending = 0
         for index in previousCount ..< rows.count {
+            let row = rows[index]
+            let pending = row.isPending ? 1 : 0
+            addedHeight += row.height
+            addedPending += pending
             let node = index + 1
-            tree[node].height += rows[index].height
-            tree[node].pending += rows[index].isPending ? 1 : 0
+            tree[node].height += row.height
+            tree[node].pending += pending
             fold(node)
         }
+        totalHeight += addedHeight
+        pendingCount += addedPending
     }
 
     /// Adds a complete node into its parent, if the parent exists yet.
@@ -252,6 +295,8 @@ struct ListLayoutEngine {
 
     private mutating func add(height: CGFloat, pending: Int, at index: Int) {
         guard height != 0 || pending != 0 else { return }
+        totalHeight += height
+        pendingCount += pending
         var node = index + 1
         while node < tree.count {
             tree[node].height += height

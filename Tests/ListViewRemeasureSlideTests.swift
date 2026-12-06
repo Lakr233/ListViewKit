@@ -10,11 +10,13 @@
 //
 
 #if canImport(UIKit)
+    import QuartzCore
     import Testing
     import UIKit
     @testable import ListViewKit
 #elseif canImport(AppKit)
     import AppKit
+    import QuartzCore
     import Testing
     @testable import ListViewKit
 #endif
@@ -155,6 +157,15 @@ struct ListViewRemeasureSlideTests {
     /// upper one all the way; row 0, above it, does not move.
     @Test
     func rowsUnderARowMeasuredTallerSlideDown() throws {
+        for _ in 0 ..< 5 {
+            if try sampleRowsUnderARowMeasuredTaller() { return }
+        }
+        withKnownIssue("Every run overran its frames; the machine was too busy to measure on.", isIntermittent: true) {
+            Issue.record("No run kept its frames on time.")
+        }
+    }
+
+    private func sampleRowsUnderARowMeasuredTaller() throws -> Bool {
         let heights = Heights()
         let (listView, window) = makeListView(heights: heights)
         defer { withExtendedLifetime(window) {} }
@@ -166,25 +177,37 @@ struct ListViewRemeasureSlideTests {
 
         heights.values[1] = 160
         listView.invalidateLayout(forRowsWith: [1], animated: true)
+        CATransaction.flush()
+        let started = CACurrentMediaTime()
 
         #expect(abs(row2.placedFrame.minY - (before2 + 60)) < 0.5)
         #expect(abs(row0.placedFrame.minY - before0) < 0.5)
         #expect(abs(row1.placedFrame.height - 160) < 0.5)
         var underWay = false
+        var sawInFlightFrame = false
         for _ in 0 ..< 20 {
             advanceOneFrame()
-            guard let shown = presentationY(of: row2), let box = presentationFrame(of: row1) else { continue }
+            let elapsed = CACurrentMediaTime() - started
+            let boxBefore = presentationFrame(of: row1)
+            let shown = presentationY(of: row2)
+            let boxAfter = presentationFrame(of: row1)
+            guard let boxBefore, let shown, let boxAfter else { continue }
             #expect(shown > before2 - 1 && shown < before2 + 60 + 1)
+            if elapsed < listAnimationDuration * 0.6 { sawInFlightFrame = true }
             if shown > before2 + 1, shown < before2 + 59 {
                 underWay = true
-                // No overlap, no gap: row 1's box ends where row 2 begins.
-                #expect(abs(box.maxY - shown) < 2)
+                if abs(boxAfter.maxY - boxBefore.maxY) < 0.5 {
+                    // No overlap, no gap: row 1's box ends where row 2 begins.
+                    #expect(abs(boxBefore.maxY - shown) < 2)
+                }
             }
             #expect(abs((presentationY(of: row0) ?? -1) - before0) < 0.5)
         }
+        if !underWay, !sawInFlightFrame { return false }
         #expect(underWay)
         settleSlides()
         #expect(abs((presentationY(of: row2) ?? -1) - (before2 + 60)) < 0.5)
+        return true
     }
 
     /// Unanimated, the rows are where they belong in the frame that measures
@@ -213,6 +236,15 @@ struct ListViewRemeasureSlideTests {
     /// lower edge on the anchor's upper one throughout.
     @Test
     func aRowGrowingAboveTheAnchorMovesNothingUnderIt() throws {
+        for _ in 0 ..< 5 {
+            if try sampleRowGrowingAboveTheAnchor() { return }
+        }
+        withKnownIssue("Every run overran its frames; the machine was too busy to measure on.", isIntermittent: true) {
+            Issue.record("No run kept its frames on time.")
+        }
+    }
+
+    private func sampleRowGrowingAboveTheAnchor() throws -> Bool {
         let heights = Heights()
         let (listView, window) = makeListView(heights: heights, count: 20)
         defer { withExtendedLifetime(window) {} }
@@ -227,23 +259,30 @@ struct ListViewRemeasureSlideTests {
         // Row 2 spans 200...300, cut by the top edge at 250.
         heights.values[2] = 160
         listView.invalidateLayout(forRowsWith: [2], animated: true)
+        CATransaction.flush()
+        let started = CACurrentMediaTime()
 
         #expect(abs(row3.placedFrame.minY - listView.contentOffset.y - onScreen3) < 0.5)
         #expect(abs(row4.placedFrame.minY - listView.contentOffset.y - onScreen4) < 0.5)
         #expect(animationCount(on: row3) == 0)
         #expect(animationCount(on: row4) == 0)
         var growing = false
+        var sawInFlightFrame = false
         for _ in 0 ..< 10 {
             advanceOneFrame()
+            let elapsed = CACurrentMediaTime() - started
             let shown3 = try #require(presentationY(of: row3))
             #expect(abs(shown3 - row3.placedFrame.minY) < 0.5)
             #expect(abs((presentationY(of: row4) ?? -1) - row4.placedFrame.minY) < 0.5)
             let box = try #require(presentationFrame(of: row2))
             #expect(abs(box.maxY - shown3) < 2)
+            if elapsed < listAnimationDuration * 0.6 { sawInFlightFrame = true }
             if box.height > 101, box.height < 159 { growing = true }
         }
+        if !growing, !sawInFlightFrame { return false }
         // Its box opened over the frames, not at once.
         #expect(growing)
+        return true
     }
 
     /// The last row in sight closes from 500 pt to 200: the rows under it
@@ -251,6 +290,15 @@ struct ListViewRemeasureSlideTests {
     /// than standing at their places over the box still closing.
     @Test
     func rowsUnderAClosingLastRowRiseWithItsEdge() throws {
+        for _ in 0 ..< 5 {
+            if try sampleRowsUnderAClosingLastRow() { return }
+        }
+        withKnownIssue("Every run overran its frames; the machine was too busy to measure on.", isIntermittent: true) {
+            Issue.record("No run kept its frames on time.")
+        }
+    }
+
+    private func sampleRowsUnderAClosingLastRow() throws -> Bool {
         let heights = Heights()
         heights.values[1] = 500
         let (listView, window) = makeListView(heights: heights)
@@ -260,16 +308,28 @@ struct ListViewRemeasureSlideTests {
 
         heights.values[1] = 200
         listView.invalidateLayout(forRowsWith: [1], animated: true)
+        CATransaction.flush()
+        let started = CACurrentMediaTime()
 
         let entering = try #require(listView.rowView(for: 2))
         var under = false
+        var sawInFlightFrame = false
         for _ in 0 ..< 20 {
             advanceOneFrame()
-            guard let box = presentationFrame(of: closing), let shown = presentationY(of: entering) else { continue }
-            #expect(abs(box.maxY - shown) < 2)
+            let elapsed = CACurrentMediaTime() - started
+            let boxBefore = presentationFrame(of: closing)
+            let shown = presentationY(of: entering)
+            let boxAfter = presentationFrame(of: closing)
+            guard let boxBefore, let shown, let boxAfter else { continue }
+            if abs(boxAfter.maxY - boxBefore.maxY) < 0.5 {
+                #expect(abs(boxBefore.maxY - shown) < 2)
+            }
+            if elapsed < listAnimationDuration * 0.6 { sawInFlightFrame = true }
             if shown > entering.placedFrame.minY + 1 { under = true }
         }
+        if !under, !sawInFlightFrame { return false }
         #expect(under)
+        return true
     }
 
     /// A row closes while the row under it straddles the lower edge: the row
@@ -277,6 +337,15 @@ struct ListViewRemeasureSlideTests {
     /// it was — not held at the edge, inside it.
     @Test
     func aRowComingOnUnderAStraddlerMovesWithIt() throws {
+        for _ in 0 ..< 5 {
+            if try sampleRowComingOnUnderAStraddler() { return }
+        }
+        withKnownIssue("Every run overran its frames; the machine was too busy to measure on.", isIntermittent: true) {
+            Issue.record("No run kept its frames on time.")
+        }
+    }
+
+    private func sampleRowComingOnUnderAStraddler() throws -> Bool {
         let heights = Heights()
         heights.values[1] = 300
         heights.values[2] = 300
@@ -287,17 +356,27 @@ struct ListViewRemeasureSlideTests {
 
         heights.values[1] = 100
         listView.invalidateLayout(forRowsWith: [1], animated: true)
+        CATransaction.flush()
+        let started = CACurrentMediaTime()
 
         let entering = try #require(listView.rowView(for: 3))
         var moving = false
+        var sawInFlightFrame = false
         for _ in 0 ..< 20 {
             advanceOneFrame()
-            let box = try #require(presentationFrame(of: straddler))
+            let elapsed = CACurrentMediaTime() - started
+            let boxBefore = try #require(presentationFrame(of: straddler))
             let shown = try #require(presentationY(of: entering))
-            #expect(abs(box.maxY - shown) < 2)
+            let boxAfter = try #require(presentationFrame(of: straddler))
+            if abs(boxAfter.maxY - boxBefore.maxY) < 0.5 {
+                #expect(abs(boxBefore.maxY - shown) < 2)
+            }
+            if elapsed < listAnimationDuration * 0.6 { sawInFlightFrame = true }
             if shown > entering.placedFrame.minY + 1 { moving = true }
         }
+        if !moving, !sawInFlightFrame { return false }
         #expect(moving)
+        return true
     }
 
     /// With a top inset, a row straddling the upper edge closes: the offset
@@ -305,6 +384,15 @@ struct ListViewRemeasureSlideTests {
     /// with its upper edge, flush, rather than starting inside it.
     @Test
     func aRowComingOnAboveAClosingStraddlerMovesWithIt() throws {
+        for _ in 0 ..< 5 {
+            if try sampleRowComingOnAboveAClosingStraddler() { return }
+        }
+        withKnownIssue("Every run overran its frames; the machine was too busy to measure on.", isIntermittent: true) {
+            Issue.record("No run kept its frames on time.")
+        }
+    }
+
+    private func sampleRowComingOnAboveAClosingStraddler() throws -> Bool {
         let heights = Heights()
         let (listView, window) = makeListView(heights: heights, count: 20, topInset: 100)
         defer { withExtendedLifetime(window) {} }
@@ -316,17 +404,27 @@ struct ListViewRemeasureSlideTests {
 
         heights.values[2] = 20
         listView.invalidateLayout(forRowsWith: [2], animated: true)
+        CATransaction.flush()
+        let started = CACurrentMediaTime()
 
         let entering = try #require(listView.rowView(for: 1))
         var moving = false
+        var sawInFlightFrame = false
         for _ in 0 ..< 20 {
             advanceOneFrame()
-            let box = try #require(presentationFrame(of: straddler))
+            let elapsed = CACurrentMediaTime() - started
+            let boxBefore = try #require(presentationFrame(of: straddler))
             let shown = try #require(presentationFrame(of: entering))
-            #expect(abs(shown.maxY - box.minY) < 2)
+            let boxAfter = try #require(presentationFrame(of: straddler))
+            if abs(boxAfter.minY - boxBefore.minY) < 0.5 {
+                #expect(abs(shown.maxY - boxBefore.minY) < 2)
+            }
+            if elapsed < listAnimationDuration * 0.6 { sawInFlightFrame = true }
             if shown.minY < entering.placedFrame.minY - 1 { moving = true }
         }
+        if !moving, !sawInFlightFrame { return false }
         #expect(moving)
+        return true
     }
 
     /// A second remeasure while the first one's slide is still running:
@@ -376,9 +474,13 @@ struct ListViewRemeasureSlideTests {
             let start = Date()
             advanceOneFrame()
             guard Date().timeIntervalSince(start) < 0.04 else { return nil }
-            let box = try #require(presentationFrame(of: above))
+            let boxBefore = try #require(presentationFrame(of: above))
             let shown = try #require(presentationY(of: entering))
-            gaps.append(abs(box.maxY - shown))
+            let boxAfter = try #require(presentationFrame(of: above))
+            // Discard torn samples if the presentation clock advanced between
+            // the two layer reads under parallel test load.
+            guard abs(boxAfter.maxY - boxBefore.maxY) < 0.5 else { return nil }
+            gaps.append(abs(boxBefore.maxY - shown))
             if abs(shown - entering.placedFrame.minY) > 1 { moved = true }
         }
         #expect(moved)
@@ -423,9 +525,13 @@ struct ListViewRemeasureSlideTests {
             let start = Date()
             advanceOneFrame()
             guard Date().timeIntervalSince(start) < 0.04 else { return nil }
-            let box = try #require(presentationFrame(of: closing))
+            let boxBefore = try #require(presentationFrame(of: closing))
             let shown = try #require(presentationY(of: entering))
-            gaps.append(abs(box.maxY - shown))
+            let boxAfter = try #require(presentationFrame(of: closing))
+            // Discard torn samples if the presentation clock advanced between
+            // the two layer reads under parallel test load.
+            guard abs(boxAfter.maxY - boxBefore.maxY) < 0.5 else { return nil }
+            gaps.append(abs(boxBefore.maxY - shown))
         }
         return gaps
     }

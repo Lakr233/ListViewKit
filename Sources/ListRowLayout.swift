@@ -39,6 +39,10 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     /// How many rows have been measured, so the list can tell whether a
     /// layout pass measured any.
     private(set) var measurementCount = 0
+    /// Monotonic counter bumped whenever any existing row's frame (`origin.y`,
+    /// `width`, or `height`) may have changed. Pure scroll passes leave it
+    /// untouched, letting the list skip scanning mounted rows' frames.
+    private(set) var geometryGeneration: UInt64 = 0
 
     init(_ listView: ListView<Item>) {
         self.listView = listView
@@ -47,12 +51,23 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     // MARK: - Geometry
 
     var contentHeight: CGFloat { engine.totalHeight }
+    var width: CGFloat { contentWidth }
     var rowCount: Int { engine.count }
     var hasPendingRows: Bool { engine.hasPendingRows }
     var pendingRowCount: Int { engine.pendingCount }
 
+    func height(at index: Int) -> CGFloat {
+        engine.height(at: index)
+    }
+
     func frame(for index: Int) -> CGRect? {
-        geometry.frame(for: index)
+        guard index >= 0, index < engine.count else { return nil }
+        return CGRect(
+            x: 0,
+            y: engine.offset(at: index),
+            width: contentWidth,
+            height: engine.height(at: index)
+        )
     }
 
     /// The row frames as they stand now, kept readable after the layout
@@ -78,7 +93,8 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     }
 
     func hasPendingRows(intersecting rect: CGRect) -> Bool {
-        engine.pendingCount(in: indices(intersecting: rect)) > 0
+        guard engine.hasPendingRows else { return false }
+        return engine.pendingCount(in: indices(intersecting: rect)) > 0
     }
 
     func indices(intersecting rect: CGRect) -> Range<Int> {
@@ -125,6 +141,7 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
             rows[row.index] = .init(height: row.height, isPending: true)
         }
         engine.reset(rows)
+        geometryGeneration &+= 1
     }
 
     /// Adds `count` rows at the end without touching the existing ones. This
@@ -144,31 +161,54 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     /// typically has only the stretch near the viewport measured, so looking
     /// those up beats hashing every identifier in the list.
     private func rows(for items: ArraySlice<Item>) -> [ListLayoutEngine.Row] {
-        var rows: [ListLayoutEngine.Row]
+        let start = items.startIndex
+        let measured = measured
         if let estimate = listView.uniformEstimatedHeight {
-            rows = Array(repeating: .init(height: estimate, isPending: true), count: items.count)
-        } else {
-            rows = []
-            rows.reserveCapacity(items.count)
+            var rows = Array(repeating: ListLayoutEngine.Row(height: estimate, isPending: true), count: items.count)
+            if !measured.isEmpty {
+                if measured.count < items.count {
+                    let indexByID = listView.indexByID
+                    for (identifier, height) in measured {
+                        // Measurements outlive their rows until an apply drops them,
+                        // and an append only covers the rows past the old end.
+                        guard let index = indexByID[identifier], items.indices.contains(index) else { continue }
+                        rows[index - start] = .init(height: height, isPending: false)
+                    }
+                } else {
+                    for index in items.indices {
+                        guard let height = measured[items[index].id] else { continue }
+                        rows[index - start] = .init(height: height, isPending: false)
+                    }
+                }
+            }
+            return rows
+        }
+
+        var rows: [ListLayoutEngine.Row] = []
+        rows.reserveCapacity(items.count)
+        if measured.isEmpty {
             for index in items.indices {
                 rows.append(.init(height: listView.estimatedHeight(for: items[index]), isPending: true))
             }
-        }
-
-        let start = items.startIndex
-        let measured = measured
-        if measured.count < items.count {
+        } else if measured.count < items.count {
+            for index in items.indices {
+                rows.append(.init(height: listView.estimatedHeight(for: items[index]), isPending: true))
+            }
             let indexByID = listView.indexByID
             for (identifier, height) in measured {
-                // Measurements outlive their rows until an apply drops them,
-                // and an append only covers the rows past the old end.
                 guard let index = indexByID[identifier], items.indices.contains(index) else { continue }
                 rows[index - start] = .init(height: height, isPending: false)
             }
         } else {
+            // Check measured heights first so already-measured items skip
+            // running conditional registration predicates.
             for index in items.indices {
-                guard let height = measured[items[index].id] else { continue }
-                rows[index - start] = .init(height: height, isPending: false)
+                let item = items[index]
+                if let height = measured[item.id] {
+                    rows.append(.init(height: height, isPending: false))
+                } else {
+                    rows.append(.init(height: listView.estimatedHeight(for: item), isPending: true))
+                }
             }
         }
         return rows
@@ -197,6 +237,7 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
         let width = listView.bounds.width
         guard width != contentWidth else { return }
         contentWidth = width
+        geometryGeneration &+= 1
         guard engine.count > 0, !measured.isEmpty else { return }
         measured.removeAll(keepingCapacity: true)
         reestimateRows()
@@ -251,6 +292,7 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     /// Returns the total height change above the anchor, which is what the
     /// content offset must move by to keep the anchor visually stationary.
     func measureRows(intersecting rect: CGRect, anchoredAt viewport: CGRect) -> CGFloat {
+        guard engine.hasPendingRows else { return 0 }
         var offsetDelta: CGFloat = 0
         // A measured row resizes the viewport's contents, so the visible span
         // has to be re-derived. Rows shorter than their estimate pull more of
@@ -269,7 +311,7 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
                 // needed here any more, and measuring one may cost as much
                 // as building it.
                 guard engine.offset(at: index) < rect.maxY else { break }
-                offsetDelta += measure(at: index, anchor: anchor, willMount: true)
+                offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
             }
         }
     }
@@ -294,7 +336,7 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
         var offsetDelta: CGFloat = 0
         func settle(_ index: Int) -> CGFloat {
             if engine.isPending(at: index) {
-                offsetDelta += measure(at: index, anchor: anchor, willMount: true)
+                offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
             }
             return engine.height(at: index)
         }
@@ -327,31 +369,40 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     }
 
     /// Measures the row at `index` if it is still at its estimate, and
-    /// returns the same offset delta as ``measureRows``.
-    func measureRow(at index: Int, anchoredAt viewport: CGRect) -> CGFloat {
-        guard index >= 0, index < engine.count, engine.isPending(at: index) else { return 0 }
+    /// returns the offset delta above the anchor along with whether its height
+    /// changed.
+    func measureRow(at index: Int, anchoredAt viewport: CGRect) -> (offsetDelta: CGFloat, heightChanged: Bool) {
+        guard index >= 0, index < engine.count, engine.isPending(at: index) else { return (0, false) }
         return measure(at: index, anchor: anchor(in: viewport), willMount: true)
     }
 
     /// Measures pending rows nearest the anchor, closest first, until
-    /// `deadline`. Returns the same offset delta as ``measureRows``.
+    /// `deadline`. Returns the offset delta above the anchor along with whether
+    /// any row's height changed.
     ///
     /// `rect` is where rows are mounted or about to be: a row measured
     /// inside it is told so, see ``ListRowContext/willMount``. Nearest first
     /// means those are the rows this reaches first, and a height that
     /// builds the row's view to answer builds the one the mount will use.
+    @discardableResult
     func drainPendingRows(
         intersecting rect: CGRect,
         anchoredAt viewport: CGRect,
         deadline: CFTimeInterval
-    ) -> CGFloat {
+    ) -> (offsetDelta: CGFloat, heightChanged: Bool) {
+        guard engine.hasPendingRows else { return (0, false) }
         let anchor = anchor(in: viewport)
         var offsetDelta: CGFloat = 0
+        var heightChanged = false
         var now = CACurrentMediaTime()
         while now < deadline, let next = engine.nextPending(near: anchor.index) {
             let top = engine.offset(at: next)
             let willMount = top < rect.maxY && top + engine.height(at: next) > rect.minY
-            offsetDelta += measure(at: next, anchor: anchor, willMount: willMount)
+            let result = measure(at: next, anchor: anchor, willMount: willMount)
+            offsetDelta += result.offsetDelta
+            if result.heightChanged {
+                heightChanged = true
+            }
             let finished = CACurrentMediaTime()
             if finished - now > Self.slowRowThreshold {
                 Self.log.warning(
@@ -364,12 +415,16 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
             }
             now = finished
         }
-        return offsetDelta
+        return (offsetDelta, heightChanged)
     }
 
     /// Measures one row and reports how much of its height change happened
-    /// above the anchor.
-    private func measure(at index: Int, anchor: Anchor, willMount: Bool) -> CGFloat {
+    /// above the anchor, along with whether the normalized height changed.
+    private func measure(
+        at index: Int,
+        anchor: Anchor,
+        willMount: Bool
+    ) -> (offsetDelta: CGFloat, heightChanged: Bool) {
         let previousHeight = engine.height(at: index)
         measurementCount &+= 1
 
@@ -380,21 +435,25 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
             // than leaving it pending, which would spin every caller that
             // loops until nothing is pending.
             engine.setHeight(previousHeight, at: index)
-            return 0
+            return (0, false)
         }
 
-        engine.setHeight(height, at: index)
-        measured[listView.items[index].id] = engine.height(at: index)
+        let changed = engine.setHeight(height, at: index)
+        let normalizedHeight = engine.height(at: index)
+        measured[listView.items[index].id] = normalizedHeight
+        if changed {
+            geometryGeneration &+= 1
+        }
         // A row at or below the anchor is on screen, so its growth is
         // something the reader should see rather than something to cancel out.
-        guard index < anchor.index else { return 0 }
-        let delta = engine.height(at: index) - previousHeight
+        guard changed, index < anchor.index else { return (0, changed) }
+        let delta = normalizedHeight - previousHeight
         // The bottom straddler's growth is on screen too: it extends below
         // the fold into the empty space after it. Cancelling it out would
         // pin the list to its own end, swallowing the travel a reader
         // following a streaming row is meant to watch. Only its shrink is
         // absorbed, holding the tail where the reader left it.
-        if index == anchor.bottomStraddler, delta > 0 { return 0 }
-        return delta
+        if index == anchor.bottomStraddler, delta > 0 { return (0, changed) }
+        return (delta, changed)
     }
 }

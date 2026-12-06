@@ -111,16 +111,18 @@ private enum ListViewKitBenchmarks {
     static func main() {
         let itemCounts = environmentList("LVK_ITEMS").map { $0.compactMap(Int.init) } ?? [1_000, 10_000, 100_000]
         var selectedKeys = environmentList("LVK_BENCH").map(Set.init)
-        // Not a column: a table of its own, printed after the others.
+        // Not a column: tables of their own, printed after the others.
         let reportsFrames = selectedKeys?.remove(framesKey) != nil || selectedKeys == nil
-        if reportsFrames, selectedKeys?.isEmpty == true {
-            reportFrames()
+        let reportsAirBuild = selectedKeys?.remove(airbuildKey) != nil || selectedKeys == nil
+        if (reportsFrames || reportsAirBuild), selectedKeys?.isEmpty == true {
+            if reportsFrames { reportFrames() }
+            if reportsAirBuild { reportAirBuild() }
             return
         }
         let selected = benchmarks.filter { selectedKeys?.contains($0.key) ?? true }
         let unknownKeys = (selectedKeys ?? []).subtracting(benchmarks.map(\.key))
         guard unknownKeys.isEmpty, !selected.isEmpty else {
-            let known = (benchmarks.map(\.key) + [framesKey]).joined(separator: ", ")
+            let known = (benchmarks.map(\.key) + [framesKey, airbuildKey]).joined(separator: ", ")
             let unknown = unknownKeys.sorted().joined(separator: ", ")
             FileHandle.standardError.write(Data("Unknown LVK_BENCH key: \(unknown). Known keys: \(known).\n".utf8))
             exit(1)
@@ -152,6 +154,428 @@ private enum ListViewKitBenchmarks {
         if reportsFrames {
             reportFrames()
         }
+        if reportsAirBuild {
+            reportAirBuild()
+        }
+    }
+
+    // MARK: - AirBuild Workloads
+
+    private static let airbuildKey = "airbuild"
+
+    private struct AirBuildItem: Identifiable, Hashable {
+        let id: Int
+        let kind: Int
+        var revision: Int = 0
+    }
+
+    /// Representative multi-subview row similar to AirBuild's roster & transcript rows.
+    @MainActor
+    private final class MultiSubviewRow: ListRowView {
+        let titleView = NSView(frame: .zero)
+        let subtitleView = NSView(frame: .zero)
+        let badgeView = NSView(frame: .zero)
+        let dividerView = NSView(frame: .zero)
+        var itemID: Int = -1
+        var hasBadge: Bool = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            for child in [titleView, subtitleView, badgeView, dividerView] {
+                child.wantsLayer = true
+                addSubview(child)
+            }
+        }
+
+        override func prepareForReuse() {
+            super.prepareForReuse()
+            itemID = -1
+            hasBadge = false
+            badgeView.isHidden = true
+        }
+
+        func configure(id: Int, hasBadge: Bool) {
+            itemID = id
+            self.hasBadge = hasBadge
+            badgeView.isHidden = !hasBadge
+        }
+
+        override func layout() {
+            super.layout()
+            let w = bounds.width
+            let h = bounds.height
+            titleView.frame = CGRect(x: 16, y: 10, width: max(0, w - 72), height: 18)
+            subtitleView.frame = CGRect(x: 16, y: 32, width: max(0, w - 72), height: 16)
+            badgeView.frame = CGRect(x: max(0, w - 44), y: 16, width: 28, height: 20)
+            dividerView.frame = CGRect(x: 16, y: max(0, h - 1), width: max(0, w - 32), height: 1)
+        }
+    }
+
+    private struct FrameStats {
+        let totalWallMs: Double
+        let totalCPUMs: Double
+        let frameCount: Int
+        let p50Ms: Double
+        let p95Ms: Double
+        let maxMs: Double
+    }
+
+    private static func makeRosterList(showsIndicator: Bool) -> ListView<AirBuildItem> {
+        let listView = ListView<AirBuildItem>(frame: CGRect(x: 0, y: 0, width: 420, height: 800))
+        listView.showsVerticalScrollIndicator = showsIndicator
+        listView.estimatedRowHeight = 64
+        listView.rows {
+            ListRow(MultiSubviewRow.self)
+                .when { $0.kind == 0 }
+                .height { _, _ in 32 }
+                .configure { row, item, _ in
+                    row.configure(id: item.id, hasBadge: false)
+                }
+            ListRow(MultiSubviewRow.self)
+                .when { $0.kind != 0 }
+                .height { item, _ in item.id.isMultiple(of: 5) ? 76 : 64 }
+                .configure { row, item, _ in
+                    row.configure(id: item.id, hasBadge: item.id.isMultiple(of: 3))
+                }
+        }
+        return listView
+    }
+
+    private static func makeTranscriptList(registrationCount: Int = 40) -> ListView<AirBuildItem> {
+        let listView = ListView<AirBuildItem>(frame: CGRect(x: 0, y: 0, width: 760, height: 800))
+        listView.showsVerticalScrollIndicator = false
+        listView.estimatedRowHeight = 64
+        listView.preparationRange = .viewports(ahead: 0.75, behind: 0.25)
+        listView.rowAnimator = ListBouncyAnimator()
+        listView.rows {
+            for kind in 0 ..< (registrationCount - 1) {
+                ListRow(MultiSubviewRow.self)
+                    .when { $0.kind == kind }
+                    .height { item, _ in CGFloat(48 + (item.id % 5) * 16) }
+                    .configure { row, item, _ in
+                        row.configure(id: item.id, hasBadge: item.id.isMultiple(of: 4))
+                    }
+            }
+            ListRow(MultiSubviewRow.self)
+                .height { item, _ in CGFloat(56 + (item.id % 4) * 18) }
+                .configure { row, item, _ in
+                    row.configure(id: item.id, hasBadge: false)
+                }
+        }
+        return listView
+    }
+
+    private static func runSweep(
+        listView: ListView<AirBuildItem>,
+        step: CGFloat,
+        useSetContentOffset: Bool,
+        runLoopTick: Bool
+    ) -> FrameStats {
+        let maxY = listView.maximumContentOffset.y
+        var frameTimes: [Double] = []
+        frameTimes.reserveCapacity(Int(ceil(maxY / step)) + 2)
+        let wallStart = DispatchTime.now().uptimeNanoseconds
+        let cpuStart = threadCPUNanoseconds()
+        var y: CGFloat = 0
+        while y < maxY {
+            y = min(maxY, y + step)
+            let frameStart = DispatchTime.now().uptimeNanoseconds
+            if useSetContentOffset {
+                listView.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            } else {
+                listView.contentOffset.y = y
+            }
+            listView.layoutSubtreeIfNeeded()
+            if runLoopTick {
+                RunLoop.main.run(mode: .default, before: Date())
+            }
+            let frameEnd = DispatchTime.now().uptimeNanoseconds
+            frameTimes.append(Double(frameEnd - frameStart) / 1_000_000)
+        }
+        let cpuEnd = threadCPUNanoseconds()
+        let wallEnd = DispatchTime.now().uptimeNanoseconds
+        let sorted = frameTimes.sorted()
+        let count = sorted.count
+        return FrameStats(
+            totalWallMs: Double(wallEnd - wallStart) / 1_000_000,
+            totalCPUMs: Double(cpuEnd - cpuStart) / 1_000_000,
+            frameCount: count,
+            p50Ms: count > 0 ? sorted[count / 2] : 0,
+            p95Ms: count > 0 ? sorted[min(count - 1, Int(Double(count) * 0.95))] : 0,
+            maxMs: sorted.last ?? 0
+        )
+    }
+
+    private static func reportAirBuild() {
+        let rosterItems = (0 ..< 309).map { AirBuildItem(id: $0, kind: $0.isMultiple(of: 40) ? 0 : 1) }
+        let transcript500 = (0 ..< 500).map { AirBuildItem(id: $0, kind: $0 % 40) }
+        let transcript2000 = (0 ..< 2_000).map { AirBuildItem(id: $0, kind: $0 % 40) }
+
+        // Warm up once
+        do {
+            let warm = makeRosterList(showsIndicator: false)
+            warm.apply(rosterItems, animated: false)
+            warm.layoutSubtreeIfNeeded()
+            _ = runSweep(listView: warm, step: 50, useSetContentOffset: true, runLoopTick: false)
+        }
+
+        print("")
+        print("AirBuild workload microbenchmarks (median of 5 runs)")
+        print("")
+        print("| Workload | Wall (ms) | CPU (ms) | Frames | p50 (ms) | p95 (ms) | Max (ms) |")
+        print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+        let airbuildFilter = ProcessInfo.processInfo.environment["LVK_AIRBUILD_FILTER"]
+        let repeatRuns = ProcessInfo.processInfo.environment["LVK_AIRBUILD_RUNS"].flatMap(Int.init) ?? 5
+
+        func measureSingleOp(name: String, runs: Int = repeatRuns, setup: () -> () -> Void) {
+            if let airbuildFilter, !name.contains(airbuildFilter) { return }
+            var walls: [Double] = []
+            var cpus: [Double] = []
+            for _ in 0 ..< runs {
+                let op = setup()
+                let wallStart = DispatchTime.now().uptimeNanoseconds
+                let cpuStart = threadCPUNanoseconds()
+                op()
+                let cpuEnd = threadCPUNanoseconds()
+                let wallEnd = DispatchTime.now().uptimeNanoseconds
+                walls.append(Double(wallEnd - wallStart) / 1_000_000)
+                cpus.append(Double(cpuEnd - cpuStart) / 1_000_000)
+            }
+            print("| \(name) | \(format(median(walls))) | \(format(median(cpus))) | 1 | \(format(median(walls))) | \(format(median(walls))) | \(format(walls.max() ?? 0)) |")
+        }
+
+        func measureSweep(name: String, runs: Int = repeatRuns, run: () -> FrameStats) {
+            if let airbuildFilter, !name.contains(airbuildFilter) { return }
+            var results: [FrameStats] = []
+            for _ in 0 ..< runs {
+                results.append(run())
+            }
+            results.sort { $0.totalWallMs < $1.totalWallMs }
+            let m = results[results.count / 2]
+            print(
+                "| \(name) | \(format(m.totalWallMs)) | \(format(m.totalCPUMs)) | \(m.frameCount) "
+                    + "| \(format(m.p50Ms)) | \(format(m.p95Ms)) | \(format(m.maxMs)) |"
+            )
+        }
+
+        // 1. 309-row cold arrive (apply from empty + layout)
+        measureSingleOp(name: "roster-arrive (309 rows, indicator off)") {
+            let list = makeRosterList(showsIndicator: false)
+            return {
+                list.apply(rosterItems, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+        measureSingleOp(name: "roster-arrive (309 rows, indicator on)") {
+            let list = makeRosterList(showsIndicator: true)
+            return {
+                list.apply(rosterItems, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+
+        // 2. 309-row high-speed sweep (19k pt end-to-end at 3000pt/s: 120Hz=25pt, 60Hz=50pt)
+        measureSweep(name: "roster-sweep 120Hz (309 rows, indicator off)") {
+            let list = makeRosterList(showsIndicator: false)
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return runSweep(listView: list, step: 25, useSetContentOffset: true, runLoopTick: false)
+        }
+        measureSweep(name: "roster-sweep 120Hz (309 rows, in NSWindow, off)") {
+            let window = NSWindow(
+                contentRect: CGRect(x: 0, y: 0, width: 420, height: 800),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            let list = makeRosterList(showsIndicator: false)
+            window.contentView = list
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            let stats = runSweep(listView: list, step: 25, useSetContentOffset: true, runLoopTick: false)
+            withExtendedLifetime(window) {}
+            return stats
+        }
+        measureSweep(name: "roster-sweep 120Hz (309 rows, in NSWindow, on)") {
+            let window = NSWindow(
+                contentRect: CGRect(x: 0, y: 0, width: 420, height: 800),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            let list = makeRosterList(showsIndicator: true)
+            window.contentView = list
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            let stats = runSweep(listView: list, step: 25, useSetContentOffset: true, runLoopTick: false)
+            withExtendedLifetime(window) {}
+            return stats
+        }
+        measureSweep(name: "roster-sweep 120Hz (309 rows, indicator on)") {
+            let list = makeRosterList(showsIndicator: true)
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return runSweep(listView: list, step: 25, useSetContentOffset: true, runLoopTick: false)
+        }
+        measureSweep(name: "roster-sweep 60Hz (309 rows, indicator off)") {
+            let list = makeRosterList(showsIndicator: false)
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return runSweep(listView: list, step: 50, useSetContentOffset: true, runLoopTick: false)
+        }
+        measureSweep(name: "roster-wheel 120Hz (309 rows, in NSWindow, off)") {
+            let window = NSWindow(
+                contentRect: CGRect(x: 0, y: 0, width: 420, height: 800),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            let list = makeRosterList(showsIndicator: false)
+            window.contentView = list
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            let stats = runWheelSweep(listView: list, step: 25, frames: 750)
+            withExtendedLifetime(window) {}
+            return stats
+        }
+
+        // 3. Transcript arrive & scroll (40 registrations + prepRange + BouncyAnimator)
+        measureSingleOp(name: "transcript-arrive (500 rows, 40 regs)") {
+            let list = makeTranscriptList()
+            return {
+                list.apply(transcript500, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+        measureSingleOp(name: "transcript-arrive (2000 rows, 40 regs)") {
+            let list = makeTranscriptList()
+            return {
+                list.apply(transcript2000, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+        measureSweep(name: "transcript-scroll 120Hz (500 rows, 40 regs + prep + bouncy)") {
+            let list = makeTranscriptList()
+            list.apply(transcript500, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return runSweep(listView: list, step: 50, useSetContentOffset: false, runLoopTick: true)
+        }
+        measureSweep(name: "transcript-scroll 120Hz (2000 rows, 40 regs + prep + bouncy)") {
+            let list = makeTranscriptList()
+            list.apply(transcript2000, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return runSweep(listView: list, step: 200, useSetContentOffset: false, runLoopTick: true)
+        }
+
+        // 4. Transcript backfill (prepend 50 rows while scrolled mid-list)
+        let prepend50 = (-50 ..< 0).map { AirBuildItem(id: $0, kind: abs($0) % 40) }
+        measureSingleOp(name: "transcript-backfill (+50 prepend on 500 rows)") {
+            let list = makeTranscriptList()
+            list.apply(transcript500, animated: false)
+            list.layoutSubtreeIfNeeded()
+            list.contentOffset.y = list.maximumContentOffset.y / 2
+            list.layoutSubtreeIfNeeded()
+            let updated = prepend50 + transcript500
+            return {
+                list.apply(updated, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+        measureSingleOp(name: "transcript-backfill (+50 prepend on 2000 rows)") {
+            let list = makeTranscriptList()
+            list.apply(transcript2000, animated: false)
+            list.layoutSubtreeIfNeeded()
+            list.contentOffset.y = list.maximumContentOffset.y / 2
+            list.layoutSubtreeIfNeeded()
+            let updated = prepend50 + transcript2000
+            return {
+                list.apply(updated, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+
+        // 5. Single-row move-to-top in 309-row list
+        var movedRoster = rosterItems
+        let lastItem = movedRoster.removeLast()
+        movedRoster.insert(lastItem, at: 0)
+        measureSingleOp(name: "roster-move-to-top (309 rows, unanimated)") {
+            let list = makeRosterList(showsIndicator: false)
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return {
+                list.apply(movedRoster, animated: false)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+        measureSingleOp(name: "roster-move-to-top (309 rows, animated)") {
+            let list = makeRosterList(showsIndicator: false)
+            list.apply(rosterItems, animated: false)
+            list.layoutSubtreeIfNeeded()
+            return {
+                list.apply(movedRoster, animated: true)
+                list.layoutSubtreeIfNeeded()
+            }
+        }
+    }
+
+    private static func runWheelSweep(
+        listView: ListView<AirBuildItem>,
+        step: Int32,
+        frames: Int
+    ) -> FrameStats {
+        func makeEvent(deltaY: Int32, phase: CGScrollPhase, timestamp: CGEventTimestamp) -> NSEvent? {
+            guard let cgEvent = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: .pixel,
+                wheelCount: 1,
+                wheel1: deltaY,
+                wheel2: 0,
+                wheel3: 0
+            ) else { return nil }
+            cgEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+            cgEvent.timestamp = timestamp
+            return NSEvent(cgEvent: cgEvent)
+        }
+        var frameTimes: [Double] = []
+        frameTimes.reserveCapacity(frames)
+        var ts: CGEventTimestamp = 1_000_000_000
+        let wallStart = DispatchTime.now().uptimeNanoseconds
+        let cpuStart = threadCPUNanoseconds()
+        if let began = makeEvent(deltaY: 0, phase: .began, timestamp: ts) {
+            listView.scrollWheel(with: began)
+        }
+        for _ in 0 ..< frames {
+            ts += 8_333_333
+            let frameStart = DispatchTime.now().uptimeNanoseconds
+            if let ev = makeEvent(deltaY: -step, phase: .changed, timestamp: ts) {
+                listView.scrollWheel(with: ev)
+            }
+            listView.layoutSubtreeIfNeeded()
+            let frameEnd = DispatchTime.now().uptimeNanoseconds
+            frameTimes.append(Double(frameEnd - frameStart) / 1_000_000)
+        }
+        ts += 8_333_333
+        if let ended = makeEvent(deltaY: 0, phase: .ended, timestamp: ts) {
+            listView.scrollWheel(with: ended)
+        }
+        listView.cancelCurrentScrolling()
+        let cpuEnd = threadCPUNanoseconds()
+        let wallEnd = DispatchTime.now().uptimeNanoseconds
+        let sorted = frameTimes.sorted()
+        let count = sorted.count
+        return FrameStats(
+            totalWallMs: Double(wallEnd - wallStart) / 1_000_000,
+            totalCPUMs: Double(cpuEnd - cpuStart) / 1_000_000,
+            frameCount: count,
+            p50Ms: count > 0 ? sorted[count / 2] : 0,
+            p95Ms: count > 0 ? sorted[min(count - 1, Int(Double(count) * 0.95))] : 0,
+            maxMs: sorted.last ?? 0
+        )
+    }
+
+    private static func threadCPUNanoseconds() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
     }
 
     // MARK: - Frames
