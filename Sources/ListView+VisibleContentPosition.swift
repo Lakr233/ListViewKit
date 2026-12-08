@@ -22,6 +22,12 @@
     #error("ListViewKit requires UIKit or AppKit")
 #endif
 
+private struct SurvivingVisibleRow {
+    let oldIndex: Int
+    let newIndex: Int
+    let displacement: CGFloat
+}
+
 extension ListView {
     /// Where a visible row stood before an apply rearranged the list.
     struct VisibleRowPosition {
@@ -112,19 +118,13 @@ extension ListView {
         previousItems: [Item],
         previousIndexByID: [Item.ID: Int]
     ) -> (index: Int, displacement: CGFloat)? {
-        struct SurvivingRow {
-            let oldIndex: Int
-            let newIndex: Int
-            let displacement: CGFloat
-        }
-
-        var surviving: [SurvivingRow] = []
+        var surviving: [SurvivingVisibleRow] = []
         surviving.reserveCapacity(positions.count)
         for position in positions {
             guard let newIndex = indexByID[position.identifier],
                   let frame = rowLayout.frame(for: newIndex)
             else { continue }
-            surviving.append(SurvivingRow(
+            surviving.append(SurvivingVisibleRow(
                 oldIndex: position.oldIndex,
                 newIndex: newIndex,
                 displacement: frame.minY - position.minY
@@ -190,7 +190,7 @@ extension ListView {
             return true
         }
 
-        func isReordered(_ row: SurvivingRow) -> Bool {
+        func isReordered(_ row: SurvivingVisibleRow) -> Bool {
             let old = row.oldIndex
             let new = row.newIndex
             if isDirectlyMovedUp(old: old, new: new) || isDirectlyMovedDown(old: old, new: new) {
