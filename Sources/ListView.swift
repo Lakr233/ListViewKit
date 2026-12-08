@@ -285,6 +285,19 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// an estimate cannot make a measured height wrong.
     public final var estimatedRowHeight: CGFloat = 44
 
+    /// Whether ``apply(_:animated:)`` keeps the rows on screen where they
+    /// stand when rows are inserted or removed above them.
+    ///
+    /// Off by default: content is laid out from the top, so a row inserted
+    /// above the viewport pushes everything after it down, the rows on screen
+    /// included. On, the offset takes up the change instead. Loading a page
+    /// of history above the rows the reader is on leaves them exactly where
+    /// they were, animated or not, with only the scroller showing the content
+    /// grew. The new rows go in at their estimates and are measured as they
+    /// are needed; a measurement above the viewport already goes into the
+    /// offset, so they never have to be measured up front.
+    public final var maintainsVisibleContentPosition = false
+
     /// Geometry generation last applied to all mounted rows. Pure scroll
     /// frames leave both the layout generation and `insetGeneration` unchanged,
     /// so `layoutContent` skips rescanning mounted rows' frames.
@@ -360,10 +373,16 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     /// reads the index says so with ``ListRow/heightDependsOnIndex()``, and its
     /// rows are measured again whenever they move.
     ///
+    /// Rows inserted or removed above the viewport move the rows on screen
+    /// unless ``maintainsVisibleContentPosition`` is on.
+    ///
     /// An override must call `super`.
     open func apply(_ newItems: [Item], animated: Bool = false) {
         let difference = ListDifference(from: items, to: newItems, indexByID: indexByID)
         guard !difference.isEmpty else { return }
+        let isTailAppend = difference.isTailAppend(previousCount: items.count)
+        // A tail append moves nothing that is on screen.
+        let visiblePositions = maintainsVisibleContentPosition && !isTailAppend ? visibleRowPositions() : []
 
         // Every snapshot is taken before any row is recycled. On AppKit taking
         // one draws the row, and drawing runs whatever layout the window owes —
@@ -382,17 +401,16 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
 
         // Where everything was, for rows that only come on screen because of
         // this change: they travel in from there instead of appearing.
-        let previousGeometry = animated ? rowLayout.geometry : nil
+        let geometryBeforeApply = animated ? rowLayout.geometry : nil
         let previousIndexByID = indexByID
         let previousItems = items
         let previouslyMounted: Set<Item.ID> = animated ? Set(visibleRows.keys) : []
 
-        let previousCount = items.count
         items = newItems
         indexByID = difference.indexByID
 
         // A tail append has nothing removed, changed or moved to invalidate.
-        if difference.isTailAppend(previousCount: previousCount) {
+        if isTailAppend {
             rowLayout.appendRows(count: difference.added.count)
         } else {
             rowLayout.reload(
@@ -401,12 +419,36 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
                 movedRowsMeasuredByIndex(difference.moved)
             )
         }
+        let offsetBeforeCompensation = contentOffset.y
+        // Before the content size grows to hold the new offset, as with any
+        // compensation, so it is never clamped on the way.
+        if !visiblePositions.isEmpty {
+            holdVisibleContent(
+                at: visiblePositions,
+                previousItems: previousItems,
+                previousIndexByID: previousIndexByID
+            )
+        }
         // Settle the viewport before anything animates or reconfigures mounted
         // rows: rows placed at their estimate would animate to the wrong height
         // and snap once the real one arrives. For an unanimated apply with no
         // rows mounted yet, `layoutNow()` below measures and mounts in one pass.
         if animated || !visibleRows.isEmpty || layoutContentDepth > 0 {
             measureViewport()
+        }
+        // The offset has taken up what moved above the reader, but whatever
+        // stood on screen before still stands in the content space as it was.
+        // An animated apply slides it from there, so it moves with the offset
+        // first or slides by exactly what the compensation hid. Before any
+        // row is mounted, which is placed in the new space already.
+        let shift = animated ? contentOffset.y - offsetBeforeCompensation : 0
+        if shift != 0 {
+            for entry in visibleRows.values {
+                setRowFrame(entry.view.placedFrame.offsetBy(dx: 0, dy: shift), on: entry.view, animated: false)
+            }
+            for (_, snapshot) in departing {
+                placeView(snapshot.frame.offsetBy(dx: 0, dy: shift), on: snapshot)
+            }
         }
 
         if !visibleRows.isEmpty {
@@ -429,7 +471,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
             }
         }
 
-        guard animated, let previousGeometry else {
+        guard animated, let geometryBeforeApply else {
             if layoutContentDepth > 0 {
                 prepareVisibleRows()
             }
@@ -437,6 +479,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
             layoutNow()
             return
         }
+        let previousGeometry = geometryBeforeApply.shifted(by: shift)
         prepareVisibleRows()
         // Every new row fades in. One that opens a seam also grows out of
         // it; the others stand where they belong (`ListView+Seams.swift`).
@@ -447,11 +490,12 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
             previousGeometry: previousGeometry
         )
         var opening: [(view: ListRowView, mountID: Int, frame: CGRect)] = []
+        var visibleAdded: [Item.ID] = []
         for identifier in difference.added {
+            guard let view = visibleRows[identifier]?.view else { continue }
+            visibleAdded.append(identifier)
             setAlpha(0, onRowWith: identifier, animated: false)
-            guard let seamY = openingSeams[identifier],
-                  let view = visibleRows[identifier]?.view
-            else { continue }
+            guard let seamY = openingSeams[identifier] else { continue }
             let frame = view.placedFrame
             setRowFrame(CGRect(x: frame.minX, y: seamY, width: frame.width, height: 0), on: view, animated: false)
             beginUnfolding(view)
@@ -464,12 +508,25 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
             else { continue }
             setRowFrame(entryFrame(from: previousFrame, of: entry.view), on: entry.view, animated: false)
         }
-        holdMountedRows(for: listRowSlideDuration)
+        let hasMovingRows = visibleRows.contains { identifier, entry in
+            guard let index = indexByID[identifier] else { return false }
+            return entry.view.placedFrame != rectForRow(at: index)
+        }
         // The rows are about to travel to their new frames. If the shorter
         // content pulls the offset off an edge, the viewport has to travel
         // with them instead of cutting to the destination.
         animatesContentSizeCorrection = true
         defer { animatesContentSizeCorrection = false }
+        guard hasMovingRows || !visibleAdded.isEmpty || !departing.isEmpty else {
+            // Nothing on screen is moving, entering or leaving — e.g. a page
+            // prepended above the viewport with `maintainsVisibleContentPosition`
+            // on. Skipping `holdMountedRows` leaves preparation free to ready
+            // the new rows immediately instead of waiting a slide duration.
+            updateVisibleRowFrames(animated: false)
+            requestLayout()
+            return
+        }
+        holdMountedRows(for: listRowSlideDuration)
         withListAnimation {
             // Before the pass over every row, which would slide these to
             // their frames and leave their boxes to open at once.
@@ -478,7 +535,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
                 row.view.requestLayout()
             }
             self.updateVisibleRowFrames(animated: true)
-            for identifier in difference.added {
+            for identifier in visibleAdded {
                 self.setAlpha(1, onRowWith: identifier, animated: true)
             }
         } completion: { _ in
