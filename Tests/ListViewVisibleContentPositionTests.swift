@@ -444,7 +444,7 @@ struct ListViewVisibleContentPositionTests {
     /// unmounted, or launch a spring scroll back to zero.
     @Test
     func anAnimatedPrependOnAShortListDoesNotOvershootOrLaunchAScroll() {
-        let listView = makeListView(count: 2, viewportHeight: 300)
+        let listView = makeListView(count: 2, viewportHeight: 400)
         #expect(listView.contentSize.height == 140)
         #expect(listView.maximumContentOffset.y == 0)
 
@@ -456,7 +456,7 @@ struct ListViewVisibleContentPositionTests {
         #expect(listView.rowView(for: 1001) != nil)
         drain(listView)
         #expect(listView.contentOffset.y == 0)
-        #expect(listView.contentSize.height == 280)
+        #expect(listView.contentSize.height == 320)
     }
 
     /// Prepending enough rows onto a short list to exceed the viewport pins
