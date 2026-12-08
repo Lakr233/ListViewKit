@@ -80,15 +80,24 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     struct Geometry {
         fileprivate let engine: ListLayoutEngine
         fileprivate let width: CGFloat
+        fileprivate var shift: CGFloat = 0
 
         func frame(for index: Int) -> CGRect? {
             guard index >= 0, index < engine.count else { return nil }
             return CGRect(
                 x: 0,
-                y: engine.offset(at: index),
+                y: engine.offset(at: index) + shift,
                 width: width,
                 height: engine.height(at: index)
             )
+        }
+
+        /// The same frames, `dy` further down: where they stand once the
+        /// offset has moved by `dy` without the reader seeing anything move.
+        func shifted(by dy: CGFloat) -> Geometry {
+            var geometry = self
+            geometry.shift += dy
+            return geometry
         }
     }
 
@@ -294,6 +303,11 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
     func measureRows(intersecting rect: CGRect, anchoredAt viewport: CGRect) -> CGFloat {
         guard engine.hasPendingRows else { return 0 }
         var offsetDelta: CGFloat = 0
+        // Taken once: the offset only takes up the delta after this returns,
+        // so `viewport` goes stale with the first row measured above the
+        // anchor, and an anchor taken from it again lands on rows above the
+        // one the reader is holding.
+        let anchor = anchor(in: viewport)
         // A measured row resizes the viewport's contents, so the visible span
         // has to be re-derived. Rows shorter than their estimate pull more of
         // them into view, and every one of those has to be measured too or the
@@ -302,7 +316,6 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
         while true {
             let indices = indices(intersecting: rect)
             guard engine.pendingCount(in: indices) > 0 else { return offsetDelta }
-            let anchor = anchor(in: viewport)
             for index in indices where engine.isPending(at: index) {
                 // A row measured taller than its estimate pushes the rows
                 // after it down, and with estimates far below the truth
@@ -314,6 +327,23 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
                 offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
             }
         }
+    }
+
+    /// Measures the pending rows in `rect` that come before `anchorIndex`,
+    /// holding the row at `anchorIndex` still: every height change among them
+    /// is returned as offset delta, however much of them is on screen.
+    ///
+    /// For rows that went in above the rows the reader was looking at. The
+    /// usual anchor is the first row whose top is on screen, and a new row
+    /// reaching into the viewport above the held one — under a navigation
+    /// bar, say — would count as on screen and push the held rows down.
+    func measureRows(intersecting rect: CGRect, before anchorIndex: Int) -> CGFloat {
+        let anchor = Anchor(index: anchorIndex)
+        var offsetDelta: CGFloat = 0
+        for index in indices(intersecting: rect) where index < anchorIndex && engine.isPending(at: index) {
+            offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
+        }
+        return offsetDelta
     }
 
     /// Measures what a viewport of `height` will show once the row at

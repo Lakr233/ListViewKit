@@ -203,6 +203,19 @@ whatever its registration declared. Only the content height and the scroller
 proportion depend on it, and only until measurement catches up — but a value
 near the truth keeps the scroller steady.
 
+### Loading history above
+
+```swift
+list.maintainsVisibleContentPosition = true   // false is the default
+list.apply(olderMessages + list.content, animated: true)
+```
+
+Rows inserted or removed above the viewport normally move the rows on screen
+with them. With this on, the offset takes up the change instead, and the rows
+on screen stay exactly where they were, animated or not: only the scroller
+shows the content grew. The new rows need no measuring up front: they go in at
+their estimates, and measuring them later is absorbed the same way.
+
 ### Invalidating a row
 
 When hosted or expandable content changes size without the item changing:
