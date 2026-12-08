@@ -314,7 +314,8 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
         // drain would visibly reshuffle the viewport a moment later. Each pass
         // clears every pending row it sees, so this ends.
         while true {
-            let indices = indices(intersecting: rect)
+            let shiftedRect = rect.offsetBy(dx: 0, dy: offsetDelta)
+            let indices = indices(intersecting: shiftedRect)
             guard engine.pendingCount(in: indices) > 0 else { return offsetDelta }
             for index in indices where engine.isPending(at: index) {
                 // A row measured taller than its estimate pushes the rows
@@ -323,25 +324,36 @@ final class ListRowLayout<Item: Identifiable & Hashable & SendableMetatype> {
                 // of estimates is many viewports of rows. Those are not
                 // needed here any more, and measuring one may cost as much
                 // as building it.
-                guard engine.offset(at: index) < rect.maxY else { break }
+                guard engine.offset(at: index) < rect.maxY + offsetDelta else { break }
                 offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
             }
         }
     }
 
-    /// Measures the pending rows in `rect` that come before `anchorIndex`,
-    /// holding the row at `anchorIndex` still: every height change among them
-    /// is returned as offset delta, however much of them is on screen.
+    /// Measures the pending rows immediately before `anchorIndex` needed to
+    /// cover `height` points above it, holding the row at `anchorIndex` still:
+    /// every height change among them is returned as offset delta, however
+    /// much of them is on screen.
     ///
-    /// For rows that went in above the rows the reader was looking at. The
-    /// usual anchor is the first row whose top is on screen, and a new row
-    /// reaching into the viewport above the held one — under a navigation
-    /// bar, say — would count as on screen and push the held rows down.
-    func measureRows(intersecting rect: CGRect, before anchorIndex: Int) -> CGFloat {
+    /// For rows that went in above the rows the reader was looking at. Walking
+    /// upwards from `anchorIndex - 1` keeps the distance from the top of the
+    /// mounted area to `anchorIndex` invariant as each row's delta goes into
+    /// the offset, so rows pushed above the mounted area by a taller neighbour
+    /// are never measured ahead of time.
+    func measureRows(filling height: CGFloat, before anchorIndex: Int) -> CGFloat {
+        guard height > 0, anchorIndex > 0, engine.hasPendingRows else { return 0 }
+        let limit = min(anchorIndex, engine.count)
+        guard engine.pendingCount(in: 0 ..< limit) > 0 else { return 0 }
         let anchor = Anchor(index: anchorIndex)
         var offsetDelta: CGFloat = 0
-        for index in indices(intersecting: rect) where index < anchorIndex && engine.isPending(at: index) {
-            offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
+        var covered: CGFloat = 0
+        var index = limit - 1
+        while index >= 0, covered < height {
+            if engine.isPending(at: index) {
+                offsetDelta += measure(at: index, anchor: anchor, willMount: true).offsetDelta
+            }
+            covered += engine.height(at: index)
+            index -= 1
         }
         return offsetDelta
     }

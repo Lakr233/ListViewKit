@@ -1799,10 +1799,26 @@ import QuartzCore
             // Animating it is exactly how it becomes visible — and by the same
             // argument it is not travel a row animator may spring on.
             scrollLedger.exclude(dy)
+            let previousOffsetY = _contentOffset.y
             _contentOffset.y += dy
             withoutImplicitAnimation { setBoundsOrigin(_contentOffset) }
             needsLayout = true
-            _trackingRawOffsetY += dy
+            let minY = minimumContentOffset.y
+            if _isTracking, previousOffsetY < minY || _contentOffset.y < minY {
+                // `minY` stays put while content grows above the viewport, so
+                // top overscroll changes by `dy` and the raw offset has to be
+                // inverted back from the new visual offset rather than shifted
+                // linearly, or the next wheel event snaps by the rubber band's
+                // slack. Bottom overscroll moves alongside `maximumContentOffset`,
+                // so a linear shift stays exact there.
+                if _contentOffset.y < minY {
+                    _trackingRawOffsetY = minY - inverseRubberBand(minY - _contentOffset.y, dimension: bounds.height)
+                } else {
+                    _trackingRawOffsetY = _contentOffset.y
+                }
+            } else {
+                _trackingRawOffsetY += dy
+            }
             _momentumAnimation?.initialOffset.y += dy
             _rubberBandAnimation?.targetOffset.y += dy
             if var target = scrollingTarget {
