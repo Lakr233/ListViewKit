@@ -2,7 +2,7 @@
 //  ListBouncyAnimator.swift
 //  ListViewKit
 //
-//  Port of BouncyLayout by Robert-Hein Hooijmans (MIT).
+//  Port of BouncyLayout by Robert-Hein Hooijmans (MIT, https://github.com/roberthein/BouncyLayout).
 //
 
 import CoreGraphics

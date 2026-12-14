@@ -866,7 +866,7 @@ extension ListScrollView {
     }
 
     fileprivate func runScroll(to offset: CGPoint, angularFrequency: Double? = nil, preserveVelocity: Bool = true) {
-        #if canImport(AppKit)
+        #if !canImport(UIKit) && canImport(AppKit)
             _rubberBandAnimation = nil
             _momentumAnimation = nil
             _isBouncing = false

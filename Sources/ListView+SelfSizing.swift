@@ -12,6 +12,8 @@ extension ListView {
         let prototype = prototype(for: registrationIndex)
         prototype.width.constant = context.width
         prototype.view.prepareForReuse()
+        // AppKit's `NSView.prepareForReuse()` resets `isHidden` to `false`.
+        if !prototype.view.isHidden { withoutListAnimation { prototype.view.isHidden = true } }
         registration(registrationIndex).configure(prototype.view, item, context)
         prototype.view.requestLayout()
         prototype.view.layoutNow()

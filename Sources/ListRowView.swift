@@ -1,3 +1,5 @@
+// Copyright (c) 2025 ktiays
+
 #if canImport(UIKit)
     import UIKit
 

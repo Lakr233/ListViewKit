@@ -133,6 +133,8 @@ private struct ReentrantApplyAnimator: ListRowAnimator {
     final class State {
         weak var listView: ListView<InvariantItem>?
         var didMutate = false
+        var activeUpdateDepth = 0
+        var deepestUpdateDepth = 0
     }
 
     let state = State()
@@ -140,6 +142,9 @@ private struct ReentrantApplyAnimator: ListRowAnimator {
 
     @MainActor
     func update(row: ListRowView, at _: Int, frame _: CGRect, in _: ListAnimatorContext) {
+        state.activeUpdateDepth += 1
+        state.deepestUpdateDepth = max(state.deepestUpdateDepth, state.activeUpdateDepth)
+        defer { state.activeUpdateDepth -= 1 }
         row.setPresentationOffset(12)
         guard !state.didMutate, let listView = state.listView else { return }
         state.didMutate = true
@@ -895,14 +900,13 @@ struct ListViewDocumentedInvariantsTests {
         #expect(first.log.resetCount == 1)
         #expect(listView.visibleRowViews.allSatisfy { $0.presentationOffset == 0 })
 
-        // Reentrant apply inside update must not recurse layoutContent.
+        // Reentrant apply inside update must not reenter applyRowAnimator/update.
         let reentrant = ReentrantApplyAnimator()
         reentrant.state.listView = listView
-        listView.deepestLayoutContentDepth = 0
         listView.rowAnimator = reentrant
         forceLayout(listView)
         #expect(reentrant.state.didMutate == true)
-        #expect(listView.deepestLayoutContentDepth == 1)
+        #expect(reentrant.state.deepestUpdateDepth == 1)
     }
 
     @Test("ScrollLedger excludes compensateScrollOffset, unanimated setContentOffset, and keepBottomAcrossResize")

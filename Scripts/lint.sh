@@ -184,6 +184,15 @@ else
     pass "Benchmarks LVK_BENCH keys and unknown-key error guard are consistent"
 fi
 
+# 9. No bare '#if canImport(AppKit)' in Sources/ (breaks Mac Catalyst where both UIKit and AppKit are importable)
+bare_appkit_hits="$(grep -En '^[[:space:]]*#if[[:space:]]+canImport\(AppKit\)[[:space:]]*$' Sources/*.swift || true)"
+if [[ -n "$bare_appkit_hits" ]]; then
+    fail "Found bare '#if canImport(AppKit)' in Sources/ (use '#if !canImport(UIKit) && canImport(AppKit)' or '#elseif canImport(AppKit)'):"
+    printf '%s\n' "$bare_appkit_hits" >&2
+else
+    pass "No bare '#if canImport(AppKit)' guards in Sources/ (Mac Catalyst safe)"
+fi
+
 if [[ "$failures" -gt 0 ]]; then
     printf 'Lint failed with %d error(s).\n' "$failures" >&2
     exit 1

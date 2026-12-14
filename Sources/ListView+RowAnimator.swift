@@ -107,9 +107,9 @@ extension ListView {
     private func applyRowDisplacements() {
         guard let animator = rowAnimator, !visibleRows.isEmpty else { return }
         let context = animatorContext(scrollDelta: 0, deltaTime: 0)
-        let keepsRowsReady = isPreparing
-        let mounted = keepsRowsReady ? mountRect : .zero
         drivingRowAnimator {
+            let keepsRowsReady = isPreparing
+            let mounted = keepsRowsReady ? mountRect : .zero
             withoutImplicitAnimation {
                 for (identifier, entry) in visibleRows {
                     guard let index = indexByID[identifier] else { continue }
