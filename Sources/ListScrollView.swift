@@ -1,105 +1,63 @@
-//
-//  Created by ktiays on 2025/2/18.
-//  Copyright (c) 2025 ktiays. All rights reserved.
-//
-
 import DisplayLink
 import QuartzCore
+
+public extension ListScrollView {
+    /// The minimum point (in content view coordinates) that the view can be scrolled.
+    var minimumContentOffset: CGPoint { .init(x: -adjustedContentInset.left, y: -adjustedContentInset.top) }
+    /// The maximum point (in content view coordinates) that the view can be scrolled.
+    var maximumContentOffset: CGPoint {
+        let min = minimumContentOffset
+        return .init(
+            x: ceil(max(min.x, resolvedContentSize.width - bounds.width + adjustedContentInset.right)),
+            y: ceil(max(min.y, resolvedContentSize.height - bounds.height + adjustedContentInset.bottom))
+        )
+    }
+}
+
+extension ListScrollView {
+    func isContentOffsetWithinBounds(offset: CGPoint) -> Bool {
+        let min = minimumContentOffset, max = maximumContentOffset
+        return offset.x >= min.x && offset.x <= max.x && offset.y >= min.y && offset.y <= max.y
+    }
+    func nearestScrollLocationInBounds(offset: CGPoint) -> CGPoint {
+        let min = minimumContentOffset, max = maximumContentOffset
+        return .init(x: CGFloat.minimum(CGFloat.maximum(min.x, offset.x), max.x), y: CGFloat.minimum(CGFloat.maximum(min.y, offset.y), max.y))
+    }
+}
 
 #if canImport(UIKit)
     import UIKit
 
     open class ListScrollView: UIScrollView {
-        // Members that are not open are `final`, so the list's calls into
-        // them stay direct now that `ListView` is open. See `ListView`.
-
-        /// Bound to this view, so it ticks with the display showing it and
-        /// holds the view weakly. `CADisplayLink(target:)` did neither: it
-        /// ticked with the main screen wherever the list was, and kept the
-        /// list alive until the scroll it was running had landed.
         final var scrollingDisplayLink: DisplayLink?
         static let defaultScrollingAngularFrequency: Double = 10
-        final var scrollingContext = SoftSpring2D(
-            angularFrequency: defaultScrollingAngularFrequency,
-            dampingRatio: 1,
-            threshold: 0.05
-        )
+        final var scrollingContext = SoftSpring2D(angularFrequency: defaultScrollingAngularFrequency, dampingRatio: 1, threshold: 0.05)
         private final var scrollingClock = DisplayLinkClock()
         private final var scrollingTarget: CGPoint?
-
-        /// Identifies the programmatic scroll in flight. Moved on by every
-        /// scroll a caller starts and every one that ends; left alone when the
-        /// running one is only retargeted. Whoever started a scroll compares
-        /// against it to tell whether that scroll is still the one running.
         private(set) final var scrollingSerial: UInt = 0
-
         final var scrollLedger = ScrollLedger()
-
-        /// While set, an offset that a content-size change pushed out of
-        /// bounds travels to its new home instead of snapping there. A caller
-        /// animating its rows has to move the viewport along with them, or the
-        /// correction reads as a jump in the middle of the animation.
         final var animatesContentSizeCorrection = false
-
         /// See ``suppressAutoScroll()``.
         public private(set) var isAutoScrollSuppressed = false
         final var autoScrollSuppressionDeadline: CFTimeInterval = 0
         final var autoScrollSuppressionTimer: Timer?
-
-        /// The viewport size the previous layout pass ran against. Offsets
-        /// route through layout too, so a resize is only recognisable by
-        /// comparing against what was laid out last.
         final var lastLaidOutViewportSize: CGSize?
-
-        /// `UIScrollView` bounces as part of decelerating, which ownership
-        /// already reports. Mirrors the AppKit property so the gate needs no
-        /// platform split.
         final var isReboundingFromOverscroll: Bool { false }
-
-        /// Where the finger currently holds the content, measured from the
-        /// viewport's top edge, or `nil` when no finger is down.
-        ///
-        /// Viewport-relative on purpose: the consumer remembers it across the
-        /// end of a gesture, and what stays put through momentum is the place
-        /// on the glass, not a point in the content rushing past it.
-        final var interactionLocationInViewportY: CGFloat? {
-            guard isTracking else { return nil }
-            return panGestureRecognizer.location(in: self).y - contentOffset.y
-        }
-
-        /// The minimum point (in content view coordinates) that the view can be scrolled.
-        public final var minimumContentOffset: CGPoint {
-            .init(x: -adjustedContentInset.left, y: -adjustedContentInset.top)
-        }
-
-        /// The maximum point (in content view coordinates) that the view can be scrolled.
-        public final var maximumContentOffset: CGPoint {
-            let min = minimumContentOffset
-            return .init(
-                x: ceil(max(min.x, contentSize.width - bounds.width + adjustedContentInset.right)),
-                y: ceil(max(min.y, contentSize.height - bounds.height + adjustedContentInset.bottom))
-            )
-        }
+        fileprivate final var resolvedContentSize: CGSize { contentSize }
+        private final var clampsForContentSize = false
+        private final var placesOffsetAfterCancel = false
+        final var interactionLocationInViewportY: CGFloat? { isTracking ? panGestureRecognizer.location(in: self).y - contentOffset.y : nil }
 
         override open var contentSize: CGSize {
             get { super.contentSize }
             set {
                 if super.contentSize != newValue {
-                    let currentOffset = contentOffset
-                    // Shrinking the content makes UIScrollView pull the offset
-                    // back in by itself. That is a clamp, not a scroll, and
-                    // inside a caller's block it would animate as one. Nor is
-                    // it anyone's hand (``contentOffset``).
-                    let wasClamping = clampsForContentSize
+                    let currentOffset = contentOffset, wasClamping = clampsForContentSize
                     clampsForContentSize = true
                     withoutListAnimation { super.contentSize = newValue }
                     clampsForContentSize = wasClamping
-                    // Only when it moved: `setContentOffset(_:animated:)` stops
-                    // a fling even when handed the offset it already has, and
-                    // streaming content grows under one on every update.
-                    if contentOffset != currentOffset {
-                        applyContentOffset(currentOffset)
-                    }
+                    // Only restore if UIScrollView clamped: unconditional setContentOffset kills active flings.
+                    if contentOffset != currentOffset { applyContentOffset(currentOffset) }
                 }
                 reconcileOffsetWithContentSize()
             }
@@ -109,122 +67,38 @@ import QuartzCore
             get { super.contentOffset }
             set {
                 guard super.contentOffset != newValue else { return }
-                // A finger, or the momentum it leaves, moving the offset takes
-                // over from a programmatic scroll in flight here, in the same
-                // turn. The link's own check comes a tick later, and a busy
-                // main thread can deliver the whole drag between two ticks:
-                // the next tick then found the finger already lifted and put
-                // the offset back where the spring had it, undoing the drag
-                // at once (AppKit cancels as its gesture begins). Cancelled
-                // after the write, so the scroll stops where the hand put it:
-                // a tick already on its way finds nothing to move back.
                 super.contentOffset = newValue
-                // A finger resting on a list that is past an edge does not
-                // take it over: the scroll holds there and brings it back in
-                // once the finger lifts (``handleScrollingAnimation(_:)``).
+                // A finger resting past an edge holds the scroll instead of cancelling it.
                 if scrollingTarget != nil, !clampsForContentSize,
-                   isDragging || isDecelerating || (isTracking && isContentOffsetWithinBounds(offset: newValue))
-                {
+                   isDragging || isDecelerating || (isTracking && isContentOffsetWithinBounds(offset: newValue)) {
                     cancelCurrentScrolling()
                 }
             }
         }
 
-        /// Set while UIScrollView pulls the offset in after the content
-        /// shrank: a clamp, not a hand on the list.
-        private final var clampsForContentSize = false
-
-        final func isContentOffsetWithinBounds(offset: CGPoint) -> Bool {
-            let min = minimumContentOffset
-            let max = maximumContentOffset
-            return true
-                && offset.x >= min.x && offset.x <= max.x
-                && offset.y >= min.y && offset.y <= max.y
-        }
-
-        final func nearestScrollLocationInBounds(offset: CGPoint) -> CGPoint {
-            let min = minimumContentOffset
-            let max = maximumContentOffset
-            return .init(
-                x: CGFloat.minimum(CGFloat.maximum(min.x, offset.x), max.x),
-                y: CGFloat.minimum(CGFloat.maximum(min.y, offset.y), max.y)
-            )
-        }
-
-        /// Puts the offset back in bounds at the end of a layout pass. It runs
-        /// even when the size is unchanged: a row shrinking above the anchor
-        /// and one growing below it cancel out in the total while the offset
-        /// still moved, and nothing else would notice it left the bounds.
-        ///
-        /// Whether the offset may sit outside the bounds is a question about
-        /// who owns it, not about the offset itself: deferred measurement
-        /// routinely shifts it past an edge on its way to the right place.
         private final func reconcileOffsetWithContentSize() {
-            // A finger, momentum or a rebound already owns the offset. Those
-            // either clamp themselves every frame or are holding a deliberate
-            // overscroll, and interrupting one cancels the bounce. Asked of
-            // ownership rather than of ``isUserInteractingWithScroll``: an
-            // offset outside the content is wrong regardless of whether the
-            // host is currently allowed to scroll, and this is the only thing
-            // left running that would notice.
-            // A scroll held under a resting finger, on its way back in from
-            // past an edge, is still the list's, and still retargeted: only
-            // a drag or momentum has the offset to itself. So is an animated
-            // correction asked for while a finger rests — a row leaving the
-            // end of a list the reader's finger is on: it waits under the
-            // finger and travels back once it lifts, rather than standing
-            // past the end until something lays the list out again.
+            // A scroll or animated correction under a resting finger still belongs to the list.
             let correctsUnderAFinger = scrollingTarget != nil || animatesContentSizeCorrection
-            if correctsUnderAFinger ? (isDragging || isDecelerating) : isScrollOffsetOwnedByUser {
-                return
-            }
+            if correctsUnderAFinger ? (isDragging || isDecelerating) : isScrollOffsetOwnedByUser { return }
             if let target = scrollingTarget {
-                // A programmatic scroll keeps running, retargeted onto the new
-                // edge so it lands there instead of short of it.
                 let clamped = nearestScrollLocationInBounds(offset: target)
                 if clamped != target {
-                    // Still the same scroll, so still at the pace it was given.
-                    runScroll(
-                        to: clamped,
-                        angularFrequency: isReboundingFromOverscroll ? nil : scrollingContext.y.angularFrequency
-                    )
+                    runScroll(to: clamped, angularFrequency: isReboundingFromOverscroll ? nil : scrollingContext.y.angularFrequency)
                 }
                 return
             }
             let clamped = nearestScrollLocationInBounds(offset: contentOffset)
             guard clamped != contentOffset else { return }
-            if animatesContentSizeCorrection {
-                scroll(to: clamped, preserveVelocity: false)
-            } else {
-                // Deferred measurement resizes the content over and over, so
-                // an idle list lands on the new edge outright: animating every
-                // correction restarts the slide on each pass and reads as the
-                // list scrolling by itself.
-                applyContentOffsetWithoutTravel(clamped)
-            }
+            if animatesContentSizeCorrection { scroll(to: clamped, preserveVelocity: false) }
+            else { applyContentOffsetWithoutTravel(clamped) }
         }
 
-        /// scroll to an offset
-        ///
-        /// The scroll view also calls this itself, to spring an offset left
-        /// outside the content back into it. An override must call `super`.
-        /// - Parameters:
-        ///   - offset: where
-        ///   - angularFrequency: bigger value will handle animation faster
-        ///   - preserveVelocity: keep current velocity when retargeting
-        open func scroll(
-            to offset: CGPoint,
-            angularFrequency: Double? = nil,
-            preserveVelocity: Bool = true
-        ) {
+        /// Programmatically springs to `offset`. Overrides must call `super`.
+        open func scroll(to offset: CGPoint, angularFrequency: Double? = nil, preserveVelocity: Bool = true) {
             scrollingSerial &+= 1
             runScroll(to: offset, angularFrequency: angularFrequency, preserveVelocity: preserveVelocity)
         }
 
-        /// Points the programmatic scroll in flight somewhere else without
-        /// starting a new one: it keeps its velocity, its pace and its
-        /// ``scrollingSerial``. Does nothing when no such scroll is running
-        /// or the target would not change.
         final func retargetScrolling(to offset: CGPoint) {
             guard let current = scrollingTarget else { return }
             let target = nearestScrollLocationInBounds(offset: offset)
@@ -232,35 +106,17 @@ import QuartzCore
             runScroll(to: target, angularFrequency: scrollingContext.y.angularFrequency)
         }
 
-        private final func runScroll(
-            to offset: CGPoint,
-            angularFrequency: Double? = nil,
-            preserveVelocity: Bool = true
-        ) {
+        private final func runScroll(to offset: CGPoint, angularFrequency: Double? = nil, preserveVelocity: Bool = true) {
             let target = nearestScrollLocationInBounds(offset: offset)
-            // update the context, but we need to keep the velocity
-            let velocity: CGPoint = if preserveVelocity {
-                .init(
-                    x: scrollingContext.x.velocity,
-                    y: scrollingContext.y.velocity
-                )
-            } else {
-                .init(x: 0, y: 0)
-            }
             scrollingContext.setCurrent(
                 .init(x: ceil(contentOffset.x), y: ceil(contentOffset.y)),
-                vel: .init(x: velocity.x, y: velocity.y)
+                vel: preserveVelocity ? .init(x: scrollingContext.x.velocity, y: scrollingContext.y.velocity) : .init(x: 0, y: 0)
             )
-            // Per call: a frequency one scroll asked for is not the next one's.
-            // One the spring cannot run on — zero, negative, NaN, infinite —
-            // would never arrive, so it falls back to the default as well.
-            let frequency = angularFrequency.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-                ?? Self.defaultScrollingAngularFrequency
+            let frequency = angularFrequency.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? Self.defaultScrollingAngularFrequency
             scrollingContext.x.angularFrequency = frequency
             scrollingContext.y.angularFrequency = frequency
             scrollingContext.setTarget(.init(x: ceil(target.x), y: ceil(target.y)))
             scrollingTarget = target
-
             guard scrollingDisplayLink == nil else { return }
             let link = DisplayLink(context: .view(self), preferredFrameRateRange: .list)
             link.delegate = self
@@ -268,47 +124,21 @@ import QuartzCore
             scrollingClock = DisplayLinkClock()
         }
 
-        /// Stops the programmatic scroll, momentum or rebound in flight where
-        /// it is.
-        ///
-        /// The scroll view also calls this itself whenever a gesture or an
-        /// unanimated offset takes over, sometimes once a frame. An override
-        /// must call `super` and should stay cheap.
+        /// Stops the programmatic scroll, momentum, or rebound in flight. Overrides must call `super`.
         open func cancelCurrentScrolling() {
             scrollingSerial &+= 1
-            guard scrollingDisplayLink != nil
-                || scrollingTarget != nil
-                || !scrollingContext.completed
-            else { return }
-            let currentContentOffset = contentOffset
-            scrollingContext.setCurrent(
-                .init(x: currentContentOffset.x, y: currentContentOffset.y),
-                vel: .init(x: 0, y: 0)
-            )
-            let wasScrolling = scrollingTarget != nil
+            guard scrollingDisplayLink != nil || scrollingTarget != nil || !scrollingContext.completed else { return }
+            let current = contentOffset, wasScrolling = scrollingTarget != nil
             scrollingTarget = nil
-            scrollingContext.setTarget(.init(x: currentContentOffset.x, y: currentContentOffset.y))
+            scrollingContext.setCurrent(.init(x: current.x, y: current.y), vel: .init(x: 0, y: 0))
+            scrollingContext.setTarget(.init(x: current.x, y: current.y))
             scrollingDisplayLink = nil
-            // A scroll stopped on its way back from past an edge would leave
-            // the offset out there, with blank space beyond the content,
-            // until something else laid the list out. Unless a drag or
-            // momentum holds it, or the caller is about to set the offset
-            // itself, it is put straight back in: not through
-            // ``reconcileOffsetWithContentSize()``, which inside an animated
-            // apply would start another scroll from here.
-            if wasScrolling, !placesOffsetAfterCancel, !isDragging, !isDecelerating,
-               !isContentOffsetWithinBounds(offset: currentContentOffset)
-            {
-                applyContentOffsetWithoutTravel(nearestScrollLocationInBounds(offset: currentContentOffset))
+            // Snap out-of-bounds offset directly (not via reconcile) unless a drag/caller owns it next.
+            if wasScrolling, !placesOffsetAfterCancel, !isDragging, !isDecelerating, !isContentOffsetWithinBounds(offset: current) {
+                applyContentOffsetWithoutTravel(nearestScrollLocationInBounds(offset: current))
             }
         }
 
-        /// Set while the list cancels a scroll only to put the offset
-        /// somewhere itself, so the cancel does not move it first.
-        private final var placesOffsetAfterCancel = false
-
-        /// Cancels the scroll in flight without putting the offset back
-        /// inside the content: the caller places it next.
         private final func cancelPlacingTheOffsetAfter() {
             let wasPlacing = placesOffsetAfterCancel
             placesOffsetAfterCancel = true
@@ -316,156 +146,64 @@ import QuartzCore
             cancelCurrentScrolling()
         }
 
-        /// Shifts the current offset and any in-flight programmatic scroll by
-        /// `dy` without cancelling it. Deferred height correction uses this so
-        /// rows above the viewport can change size while visible rows stay
-        /// visually stationary.
-        ///
-        /// Overridable so a subclass holding positions in content space can
-        /// move them along, as the list does for a row animator. An override
-        /// must call `super`, which is what actually moves the offset.
+        /// Shifts the offset and in-flight programmatic scroll by `dy` without cancelling it.
         open func compensateScrollOffset(by dy: CGFloat) {
             guard dy != 0 else { return }
-            // The whole point of this shift is that the reader cannot see it.
-            // Animating it is exactly how it becomes visible — and by the same
-            // argument it is not travel a row animator may spring on.
             scrollLedger.exclude(dy)
             withoutListAnimation { super.contentOffset.y += dy }
-            if var target = scrollingTarget {
-                target.y += dy
-                scrollingTarget = target
-                scrollingContext.setCurrent(
-                    .init(x: scrollingContext.x.value, y: scrollingContext.y.value + dy),
-                    vel: .init(
-                        x: scrollingContext.x.velocity,
-                        y: scrollingContext.y.velocity
-                    )
-                )
-                scrollingContext.setTarget(.init(x: ceil(target.x), y: ceil(target.y)))
-            }
+            guard var target = scrollingTarget else { return }
+            target.y += dy
+            scrollingTarget = target
+            scrollingContext.setCurrent(.init(x: scrollingContext.x.value, y: scrollingContext.y.value + dy),
+                                        vel: .init(x: scrollingContext.x.velocity, y: scrollingContext.y.velocity))
+            scrollingContext.setTarget(.init(x: ceil(target.x), y: ceil(target.y)))
         }
 
         final func handleScrollingAnimation(_ frame: DisplayLinkFrame) {
-            // A drag, or the momentum and the bounce it leaves, owns the
-            // offset, and UIKit brings one past an edge back itself.
-            if isDragging || isDecelerating || scrollingContext.completed {
-                cancelCurrentScrolling()
-                return
-            }
+            if isDragging || isDecelerating || scrollingContext.completed { cancelCurrentScrolling(); return }
             if isTracking {
                 let edge = nearestScrollLocationInBounds(offset: contentOffset)
-                guard edge != contentOffset else {
-                    cancelCurrentScrolling()
-                    return
-                }
-                // A finger resting on a list still on its way back from past
-                // an edge — a tap on a row, say — ends the scroll it came in
-                // on, as anywhere, but the offset still has to come back in:
-                // cancelled out there, it left blank space beyond the last
-                // row, since a touch that never drags gives UIKit nothing to
-                // bounce. It is held where it is, aimed at the nearest edge,
-                // and goes there once the finger lifts — or gives way to the
-                // drag the touch turns into.
-                if scrollingTarget != edge {
-                    scroll(to: edge, preserveVelocity: false)
-                }
-                scrollingContext.setCurrent(
-                    .init(x: contentOffset.x, y: contentOffset.y),
-                    vel: .init(x: 0, y: 0)
-                )
+                guard edge != contentOffset else { cancelCurrentScrolling(); return }
+                // Resting finger past an edge holds in place, retargeted to `edge` until lift.
+                if scrollingTarget != edge { scroll(to: edge, preserveVelocity: false) }
+                scrollingContext.setCurrent(.init(x: contentOffset.x, y: contentOffset.y), vel: .init(x: 0, y: 0))
                 _ = scrollingClock.elapsed(at: frame)
                 return
             }
-            // Timestamps rather than `frame.duration`, which UIKit quotes at
-            // the display's fastest rate however fast the link really runs.
-            let delta = min(1 / 30, scrollingClock.elapsed(at: frame))
-            scrollingContext.update(withDeltaTime: delta)
+            scrollingContext.update(withDeltaTime: min(1 / 30, scrollingClock.elapsed(at: frame)))
             applyContentOffset(springFrameWithinBounds())
         }
 
-        /// The spring's position, kept from going any further outside the
-        /// bounds than the offset already is — the AppKit rule.
-        ///
-        /// Content shrinking under an offset at its end, a row leaving the
-        /// bottom, leaves the offset past the new end, and the correction
-        /// is a scroll back from there (``reconcileOffsetWithContentSize()``).
-        /// A plain clamp made its first step the whole way: every row on
-        /// screen moved by the row's height in one frame (a chat's typing
-        /// row, 36 pt, AirBuild 2026-11-25).
         private final func springFrameWithinBounds() -> CGPoint {
-            let min = minimumContentOffset
-            let max = maximumContentOffset
-            let current = contentOffset
+            let min = minimumContentOffset, max = maximumContentOffset, current = contentOffset
             return .init(
-                x: CGFloat.minimum(
-                    CGFloat.maximum(scrollingContext.x.value, CGFloat.minimum(min.x, current.x)),
-                    CGFloat.maximum(max.x, current.x)
-                ),
-                y: CGFloat.minimum(
-                    CGFloat.maximum(scrollingContext.y.value, CGFloat.minimum(min.y, current.y)),
-                    CGFloat.maximum(max.y, current.y)
-                )
+                x: CGFloat.minimum(CGFloat.maximum(scrollingContext.x.value, CGFloat.minimum(min.x, current.x)), CGFloat.maximum(max.x, current.x)),
+                y: CGFloat.minimum(CGFloat.maximum(scrollingContext.y.value, CGFloat.minimum(min.y, current.y)), CGFloat.maximum(max.y, current.y))
             )
         }
 
         override open func setContentOffset(_ contentOffset: CGPoint, animated: Bool) {
-            if animated {
-                scroll(to: contentOffset)
-            } else {
-                cancelPlacingTheOffsetAfter()
-                applyContentOffsetWithoutTravel(contentOffset)
-            }
+            if animated { scroll(to: contentOffset) }
+            else { cancelPlacingTheOffsetAfter(); applyContentOffsetWithoutTravel(contentOffset) }
         }
 
-        /// Moves the offset without calling it travel.
-        ///
-        /// A jump to an arbitrary offset and a clamp back inside the bounds
-        /// both relocate the reader rather than carry them, so neither is
-        /// scrolling a row animator should answer.
         private final func applyContentOffsetWithoutTravel(_ offset: CGPoint) {
             scrollLedger.exclude(offset.y - contentOffset.y)
             applyContentOffset(offset)
         }
 
-        /// The funnel for every offset this class owns: display-link ticks, the
-        /// clamp after a content-size change, and the unanimated branch of
-        /// `setContentOffset`. None of those is a scroll anyone asked for, so
-        /// none may ride an animation the caller happens to have open. The
-        /// scrolls this class does animate run off the display link, which the
-        /// suppression never touches; the public setter is left alone, since
-        /// animating that one is a fair thing for a host to ask for.
         private final func applyContentOffset(_ contentOffset: CGPoint) {
-            withoutListAnimation {
-                super.setContentOffset(contentOffset, animated: false)
-            }
+            withoutListAnimation { super.setContentOffset(contentOffset, animated: false) }
         }
 
         override open func layoutSubviews() {
             super.layoutSubviews()
-            // Before the suppression below, which records the new size.
-            keepBottomAcrossResize()
-            // Both of these before `layoutContent`, so the content-size change
-            // it makes already sees the suppression.
+            keepBottomAcrossResize() // Must run before suppression records the new size.
             suppressAutoScrollIfViewportResized()
-            // The platform's own drag and deceleration never call into this
-            // class, so the tail after one is armed from here.
-            if isTracking || isDragging || isDecelerating {
-                suppressAutoScroll()
-            }
-            // Every offset change ends up here — changing the bounds is what
-            // scrolling is — so this is where travel is counted, including the
-            // dragging and deceleration `UIScrollView` performs without ever
-            // calling into this class.
+            if isTracking || isDragging || isDecelerating { suppressAutoScroll() }
             scrollLedger.accrue(offsetY: contentOffset.y)
             layoutContent()
         }
-
-        /// Where a subclass lays out its content, once per layout pass. Mirrors
-        /// the AppKit hook so `ListView` needs no platform split.
-        ///
-        /// `ListView` mounts, places and recycles its rows here; a subclass of
-        /// it must call `super`.
-        open func layoutContent() {}
 
         override open func didMoveToWindow() {
             super.didMoveToWindow()
@@ -473,35 +211,22 @@ import QuartzCore
             windowDidChange()
         }
 
-        /// Lands a programmatic scroll the display link can no longer be
-        /// trusted to finish. See the AppKit twin.
         private final func landScrollingOutsideTheDisplayLink() {
             guard let target = scrollingTarget else { return }
             cancelPlacingTheOffsetAfter()
-            // Inside the content, where the list stands now: a target the
-            // content moved away from while a finger rested is not.
             applyContentOffsetWithoutTravel(nearestScrollLocationInBounds(offset: target))
         }
 
-        /// Where a subclass hears about the view changing windows, after the
-        /// scroll view has landed whatever its link was animating.
-        ///
-        /// `ListView` settles its row animator here; a subclass of it must
-        /// call `super`.
+        /// Subclass hooks invoked per layout pass and after window changes settle active scrolls.
+        open func layoutContent() {}
         open func windowDidChange() {}
-
-        final func addRowSubview(_ view: UIView) {
-            addSubview(view)
-        }
+        final func addRowSubview(_ view: UIView) { addSubview(view) }
     }
 
 #elseif canImport(AppKit)
     import AppKit
 
     enum AppKitScrollPhysics {
-        // AppKit exports distinct hyperbolic coefficients for trackpads and
-        // touch input. macOS trackpad scrolling uses 0.075; 0.55 is the touch
-        // coefficient used by UIKit-style rubber banding.
         static let rubberBandCoefficient: CGFloat = 0.075
         static let touchRubberBandCoefficient: CGFloat = 0.55
         static let reboundAmplitude: CGFloat = 0.31
@@ -509,287 +234,134 @@ import QuartzCore
         static let reboundStiffness: CGFloat = 20
         static let maximumReboundVelocity: CGFloat = 20_000
 
-        static func elasticDelta(
-            forReboundDelta delta: CGFloat,
-            dimension: CGFloat,
-            coefficient: CGFloat = rubberBandCoefficient
-        ) -> CGFloat {
+        static func elasticDelta(forReboundDelta delta: CGFloat, dimension: CGFloat, coefficient: CGFloat = rubberBandCoefficient) -> CGFloat {
             guard dimension > 0 else { return 0 }
-            let magnitude = abs(delta)
-            let elasticMagnitude = dimension * magnitude * coefficient
-                / (dimension + magnitude * coefficient)
-            return delta < 0 ? -elasticMagnitude : elasticMagnitude
+            let m = abs(delta), elastic = dimension * m * coefficient / (dimension + m * coefficient)
+            return delta < 0 ? -elastic : elastic
         }
-
-        static func reboundDelta(
-            forElasticDelta delta: CGFloat,
-            dimension: CGFloat,
-            coefficient: CGFloat = rubberBandCoefficient
-        ) -> CGFloat {
+        static func reboundDelta(forElasticDelta delta: CGFloat, dimension: CGFloat, coefficient: CGFloat = rubberBandCoefficient) -> CGFloat {
             guard dimension > 0 else { return 0 }
-            let magnitude = abs(delta)
-            guard magnitude < dimension else { return delta }
-            let reboundMagnitude = magnitude * dimension
-                / (coefficient * (dimension - magnitude))
-            return delta < 0 ? -reboundMagnitude : reboundMagnitude
+            let m = abs(delta)
+            guard m < dimension else { return delta }
+            let rebound = m * dimension / (coefficient * (dimension - m))
+            return delta < 0 ? -rebound : rebound
         }
-
-        /// Matches `_NSElasticDeltaForTimeDelta` without linking private SPI.
-        static func elasticDelta(
-            initialPosition: CGFloat,
-            initialVelocity: CGFloat,
-            elapsedTime: TimeInterval
-        ) -> CGFloat {
-            let clampedVelocity = min(
-                maximumReboundVelocity,
-                max(-maximumReboundVelocity, initialVelocity)
-            )
-            let decay = exp(-elapsedTime * reboundStiffness / reboundPeriod)
-            return (initialPosition - elapsedTime * clampedVelocity * reboundAmplitude) * decay
+        /// Matches `_NSElasticDeltaForTimeDelta` without private SPI.
+        static func elasticDelta(initialPosition: CGFloat, initialVelocity: CGFloat, elapsedTime: TimeInterval) -> CGFloat {
+            let v = min(maximumReboundVelocity, max(-maximumReboundVelocity, initialVelocity))
+            return (initialPosition - elapsedTime * v * reboundAmplitude) * exp(-elapsedTime * reboundStiffness / reboundPeriod)
         }
-
         static func momentumDuration(initialVelocity: CGFloat) -> TimeInterval {
-            guard initialVelocity != 0 else { return 0 }
-            return cbrt(abs(initialVelocity) / 4_000)
+            initialVelocity == 0 ? 0 : cbrt(abs(initialVelocity) / 4_000)
         }
-
-        static func momentumDisplacement(
-            initialVelocity: CGFloat,
-            elapsedTime: TimeInterval,
-            duration: TimeInterval
-        ) -> CGFloat {
+        static func momentumDisplacement(initialVelocity: CGFloat, elapsedTime: TimeInterval, duration: TimeInterval) -> CGFloat {
             guard duration > 0 else { return 0 }
-            let progress = min(1, max(0, elapsedTime / duration))
-            let remainingVelocityFraction = pow(1 - progress, 4)
-            return initialVelocity * duration / 4 * (1 - remainingVelocityFraction)
+            return initialVelocity * duration / 4 * (1 - pow(1 - min(1, max(0, elapsedTime / duration)), 4))
         }
-
-        static func momentumVelocity(
-            initialVelocity: CGFloat,
-            elapsedTime: TimeInterval,
-            duration: TimeInterval
-        ) -> CGFloat {
+        static func momentumVelocity(initialVelocity: CGFloat, elapsedTime: TimeInterval, duration: TimeInterval) -> CGFloat {
             guard duration > 0 else { return 0 }
-            let progress = min(1, max(0, elapsedTime / duration))
-            return initialVelocity * pow(1 - progress, 3)
+            return initialVelocity * pow(1 - min(1, max(0, elapsedTime / duration)), 3)
         }
-
         static func roundToDevicePixelTowardZero(_ value: CGFloat) -> CGFloat {
-            var value = value
-            let roundedValue = round(value)
-            if abs(value - roundedValue) < 0.125 {
-                value = roundedValue
-            }
-            return value > 0 ? ceil(value - 0.5) : floor(value + 0.5)
+            let rounded = round(value)
+            let v = abs(value - rounded) < 0.125 ? rounded : value
+            return v > 0 ? ceil(v - 0.5) : floor(v + 0.5)
         }
     }
 
     private final class ListOverlayScroller: NSScroller {
         weak var owner: ListScrollView?
         weak var overlay: ListScrollerOverlay?
-
-        nonisolated override class var isCompatibleWithOverlayScrollers: Bool {
-            self == ListOverlayScroller.self
-        }
-
+        nonisolated override class var isCompatibleWithOverlayScrollers: Bool { self == ListOverlayScroller.self }
         override func mouseDown(with event: NSEvent) {
             owner?.verticalScrollerTrackingDidBegin()
             overlay?.isHandlingScrollerInteraction = true
-            defer {
-                overlay?.isHandlingScrollerInteraction = false
-                owner?.verticalScrollerTrackingDidEnd()
-            }
+            defer { overlay?.isHandlingScrollerInteraction = false; owner?.verticalScrollerTrackingDidEnd() }
             super.mouseDown(with: event)
         }
     }
 
-    private final class ListScrollerDocumentView: NSView {
-        nonisolated override var isFlipped: Bool { true }
-    }
+    private final class ListScrollerDocumentView: NSView { nonisolated override var isFlipped: Bool { true } }
 
     private final class ListScrollerOverlay: NSScrollView {
         weak var owner: ListScrollView?
         var isSynchronizing = false
-        /// True only while NSScroller itself owns a mouse interaction. Wheel
-        /// observation must never feed the driver's private offset back into the list.
         var isHandlingScrollerInteraction = false
-        /// Set whenever geometry inputs changed and `NSScrollView.layout()`
-        /// genuinely needs to tile. Pure scroll frames only reposition the
-        /// overlay's origin and update the clip view, so re-tiling on every
-        /// frame is pure waste.
         var needsGeometryLayout = true
         private var lastLaidOutSize: CGSize = .zero
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            needsGeometryLayout = true
-        }
-
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); needsGeometryLayout = true }
         override func layout() {
             guard needsGeometryLayout || frame.size != lastLaidOutSize else { return }
             lastLaidOutSize = frame.size
             needsGeometryLayout = false
             super.layout()
         }
-
         override func hitTest(_ point: NSPoint) -> NSView? {
-            guard !isHidden, let hitView = super.hitTest(point),
-                  let verticalScroller
-            else { return nil }
-            return hitView === verticalScroller || hitView.isDescendant(of: verticalScroller)
-                ? hitView
-                : nil
+            guard !isHidden, let hit = super.hitTest(point), let verticalScroller else { return nil }
+            return hit === verticalScroller || hit.isDescendant(of: verticalScroller) ? hit : nil
         }
-
-        override func scrollWheel(with event: NSEvent) {
-            owner?.scrollWheel(with: event)
-        }
-
+        override func scrollWheel(with event: NSEvent) { owner?.scrollWheel(with: event) }
         func observeScrollWheel(_ event: NSEvent) {
             guard !isHidden else { return }
-            // AppKit needs the real event to drive overlay visibility and its
-            // native elastic knob. Driver offsets never flow back unless the
-            // user is directly interacting with NSScroller.
             isSynchronizing = true
             defer { isSynchronizing = false }
             super.scrollWheel(with: event)
         }
-
         override func reflectScrolledClipView(_ clipView: NSClipView) {
             super.reflectScrolledClipView(clipView)
-            guard clipView === contentView,
-                  !isSynchronizing,
-                  isHandlingScrollerInteraction
-            else { return }
+            guard clipView === contentView, !isSynchronizing, isHandlingScrollerInteraction else { return }
             owner?.nativeScrollerDidScroll(to: clipView.bounds.origin.y)
         }
     }
 
-    /// Target and delegate of the touch-display pan. A separate object so the
-    /// Objective-C surface it needs stays off the open scroll view.
+    /// Separate Obj-C target/delegate for touch-display pan so selectors stay off `ListScrollView`.
     @MainActor
     private final class ListTouchPanDriver: NSObject, NSGestureRecognizerDelegate {
         weak var owner: ListScrollView?
-
-        @objc func handlePan(_ recognizer: NSPanGestureRecognizer) {
-            owner?.touchPanDidChange(recognizer)
-        }
-
-        func gestureRecognizer(_: NSGestureRecognizer, shouldReceive touch: NSTouch) -> Bool {
-            owner?.shouldScroll(with: touch) ?? false
-        }
-
-        func gestureRecognizer(
-            _: NSGestureRecognizer,
-            shouldBeRequiredToFailBy other: NSGestureRecognizer
-        ) -> Bool {
+        @objc func handlePan(_ recognizer: NSPanGestureRecognizer) { owner?.touchPanDidChange(recognizer) }
+        func gestureRecognizer(_: NSGestureRecognizer, shouldReceive touch: NSTouch) -> Bool { owner?.shouldScroll(with: touch) ?? false }
+        func gestureRecognizer(_: NSGestureRecognizer, shouldBeRequiredToFailBy other: NSGestureRecognizer) -> Bool {
             owner?.touchScrollTakesPrecedence(over: other) ?? false
         }
-
         func gestureRecognizerShouldBegin(_ recognizer: NSGestureRecognizer) -> Bool {
             guard let owner, let pan = recognizer as? NSPanGestureRecognizer else { return true }
-            // The list scrolls one way. A sideways drag belongs to whatever
-            // is inside the row; magnitudes only, so flipping cannot matter.
-            let translation = pan.translation(in: owner)
-            return abs(translation.y) >= abs(translation.x)
+            let t = pan.translation(in: owner)
+            return abs(t.y) >= abs(t.x)
         }
     }
 
     open class ListScrollView: NSView {
-        // Members that are not open are `final`, so the list's calls into
-        // them stay direct now that `ListView` is open. See `ListView`.
-
-        nonisolated override open var isFlipped: Bool {
-            true
-        }
-
-        /// Whether the list draws a scroller.
-        ///
-        /// Named after `UIScrollView`'s property, which the UIKit side of this
-        /// class inherits for real, so a host that wants no scroller says the
-        /// same sentence on both platforms.
-        ///
-        /// This is one more reason *not* to show a scroller, not a second
-        /// mechanism: it feeds the same geometry pass that already decides
-        /// whether the content is long enough to warrant one, so turning it
-        /// off also stops that pass from tiling a scroller nobody can see.
+        nonisolated override open var isFlipped: Bool { true }
+        /// Whether the list draws a vertical overlay scroller.
         open var showsVerticalScrollIndicator: Bool = true {
-            didSet {
-                guard showsVerticalScrollIndicator != oldValue else { return }
-                needsLayout = true
-            }
+            didSet { if showsVerticalScrollIndicator != oldValue { needsLayout = true } }
         }
 
         final var scrollingDisplayLink: DisplayLink?
         static let defaultScrollingAngularFrequency: Double = 16
-        final var scrollingContext = SoftSpring2D(
-            angularFrequency: defaultScrollingAngularFrequency,
-            dampingRatio: 1,
-            threshold: 0.05
-        )
+        final var scrollingContext = SoftSpring2D(angularFrequency: defaultScrollingAngularFrequency, dampingRatio: 1, threshold: 0.05)
         private final var scrollingTarget: CGPoint?
-
-        /// Identifies the programmatic scroll in flight. Moved on by every
-        /// scroll a caller starts and every one that ends; left alone when the
-        /// running one is only retargeted. Whoever started a scroll compares
-        /// against it to tell whether that scroll is still the one running.
         private(set) final var scrollingSerial: UInt = 0
-
         final var scrollLedger = ScrollLedger()
-
         private final var _contentOffset: CGPoint = .zero
         private final var _contentSize: CGSize = .zero
+        private final var _contentInsets: NSEdgeInsets = .init()
+        fileprivate final var resolvedContentSize: CGSize { _contentSize }
+        final var adjustedContentInset: NSEdgeInsets { _contentInsets }
 
-        /// Whether the user is currently interacting with scroll (trackpad/mouse).
-        /// Internal (not private) so integration tests can simulate a grip.
         final var _isTracking: Bool = false
-        final var isTracking: Bool {
-            _isTracking || _momentumAnimation != nil || _isVerticalScrollerTracking
-        }
-
-        /// Raw (un-rubber-banded) Y offset during user scroll tracking.
-        /// Delta is always applied to this value; rubber-band is applied only for display.
+        final var isTracking: Bool { _isTracking || _momentumAnimation != nil || _isVerticalScrollerTracking }
         private final var _trackingRawOffsetY: CGFloat = 0
-
-        /// How hard the edge resists the gesture in progress. A finger on the
-        /// display pulls the content further past an edge than a trackpad does.
         private final var _trackingRubberBandCoefficient = AppKitScrollPhysics.rubberBandCoefficient
-
-        /// True while a finger on a touch display is dragging the list.
-        ///
-        /// AppKit turns a touch into scroll-wheel events only for views it
-        /// takes for a non-AppKit framework's; a plain `NSView` overriding
-        /// `scrollWheel(with:)` receives nothing. So the touch is tracked by a
-        /// pan recognizer of our own, and feeds the same raw-offset tracking
-        /// the wheel does.
         private final var _isTouchPanning = false
         private final var _touchPanViewportY: CGFloat = 0
         private final let touchPanDriver = ListTouchPanDriver()
-
-        /// Where the pointer last delivered a scroll event, measured from the
-        /// viewport's top edge. See the UIKit twin for why viewport-relative.
-        ///
-        /// Kept after the gesture ends: unlike a lifted finger, the pointer is
-        /// still on screen, and the next wheel event will land in nearly the
-        /// same place.
         private final var _lastScrollWheelViewportY: CGFloat?
         final var interactionLocationInViewportY: CGFloat? { _lastScrollWheelViewportY }
 
-        /// True while AppKit-style overscroll rebound is active.
         private final var _isBouncing: Bool = false
-
-        /// True while native momentum events are superseded by ListViewKit's
-        /// AppKit-matched momentum or rebound animation.
         private final var _ignoresMomentumEvents: Bool = false
-
-        /// True while the running programmatic scroll belongs to a discrete
-        /// wheel — the clamp back in bounds after its notches overran an edge.
-        /// Its motion is excluded from travel the same way the notches were:
-        /// rows that stayed rigid through the scroll must not spring on the
-        /// way back.
         private final var _scrollAnimationIsExcludedFromTravel: Bool = false
-
-        /// Estimated raw scroll velocity (points/sec) for momentum and rebound handoff.
         private final var _scrollVelocityY: CGFloat = 0
         private final var _prevScrollTime: CFTimeInterval = 0
         private final var _lastVelocitySampleTime: CFTimeInterval = 0
@@ -800,16 +372,13 @@ import QuartzCore
             let duration: TimeInterval
             var elapsedTime: TimeInterval = 0
         }
-
-        private final var _momentumAnimation: MomentumAnimation?
-
         private struct RubberBandAnimation {
             var targetOffset: CGPoint
             let initialPositionY: CGFloat
             let initialVelocityY: CGFloat
             var elapsedTime: TimeInterval = 0
         }
-
+        private final var _momentumAnimation: MomentumAnimation?
         private final var _rubberBandAnimation: RubberBandAnimation?
 
         private final let scrollerOverlay = ListScrollerOverlay(frame: .zero)
@@ -817,103 +386,37 @@ import QuartzCore
         private final var _isVerticalScrollerTracking = false
         private final var isAddingRowSubview = false
         private final var lastScrollerFlashAt: CFTimeInterval = 0
-        private static let overlayEndpointInset: CGFloat = ceil(NSScroller.scrollerWidth(
-            for: .regular,
-            scrollerStyle: .overlay
-        ) / 2)
-        /// Minimum interval between programmatic `flashScrollers()` calls while
-        /// continuously scrolling. AppKit keeps an overlay scroller visible for
-        /// ~0.8s after each flash, so coalescing avoids cancelling and
-        /// recreating CoreFoundation's hide timer 120 times per second.
+        private static let overlayEndpointInset: CGFloat = ceil(NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay) / 2)
         private static let scrollerFlashCoalesceInterval: CFTimeInterval = 0.25
 
-        /// Everything ``applyScrollerGeometry(_:)`` reads. Re-tiling an
-        /// `NSScrollView` walks the view tree, re-runs Auto Layout, and
-        /// re-derives scroller metrics — an order of magnitude more work than
-        /// a scroll frame's own layout. None of it depends on the content
-        /// offset, so the pass runs only when one of these inputs moves.
         private struct ScrollerGeometry: Equatable {
             var boundsSize: CGSize
-            /// Normalized to zero while hidden so a growing content size cannot
-            /// re-tile a scroller nobody can see.
             var scrollableRange: CGFloat
             var showsScroller: Bool
-            /// Padding that keeps overlay knob endpoints clear of rounded
-            /// window corners, already netted against the overlay's own safe
-            /// area so an underlapping titlebar is not counted twice.
             var knobEndpointInsets: (top: CGFloat, bottom: CGFloat)
-
             static func == (lhs: Self, rhs: Self) -> Bool {
-                lhs.boundsSize == rhs.boundsSize
-                    && lhs.scrollableRange == rhs.scrollableRange
-                    && lhs.showsScroller == rhs.showsScroller
-                    && lhs.knobEndpointInsets == rhs.knobEndpointInsets
+                lhs.boundsSize == rhs.boundsSize && lhs.scrollableRange == rhs.scrollableRange
+                    && lhs.showsScroller == rhs.showsScroller && lhs.knobEndpointInsets == rhs.knobEndpointInsets
             }
         }
-
         private final var appliedScrollerGeometry: ScrollerGeometry?
-
-        /// Overlay placement already applied: where the chrome was pinned, and
-        /// where the knob sits inside its track. Both derive from the content
-        /// offset and the insets, so comparing them also answers "did the
-        /// content move, should the overlay flash".
         private final var appliedScrollerPlacement: (origin: CGPoint, knobOffsetY: CGFloat)?
-
-        /// Number of times the expensive geometry pass actually ran. Tests use
-        /// this to prove that scrolling alone does not re-tile the scroller.
         private(set) final var scrollerGeometryPassCount: Int = 0
 
-        /// Read through `_contentInsets` by the scroll view itself, which does
-        /// so on every pass: an overridable read there would be dynamic.
-        open var contentInsets: NSEdgeInsets {
-            get { _contentInsets }
-            set {
-                _contentInsets = newValue
-                needsLayout = true
-            }
-        }
-
-        private final var _contentInsets: NSEdgeInsets = .init()
-
-        /// While set, an offset that a content-size change pushed out of
-        /// bounds travels to its new home instead of snapping there. A caller
-        /// animating its rows has to move the viewport along with them, or the
-        /// correction reads as a jump in the middle of the animation.
         final var animatesContentSizeCorrection = false
-
         /// See ``suppressAutoScroll()``.
         public private(set) var isAutoScrollSuppressed = false
         final var autoScrollSuppressionDeadline: CFTimeInterval = 0
         final var autoScrollSuppressionTimer: Timer?
-
-        /// The viewport size the previous layout pass ran against. Offsets
-        /// route through layout too, so a resize is only recognisable by
-        /// comparing against what was laid out last.
         final var lastLaidOutViewportSize: CGSize?
-
-        /// True while the rebound curve is still carrying the content back to
-        /// an edge.
-        ///
-        /// Deliberately not part of ``isScrollOffsetOwnedByUser``: a rebound
-        /// carries a `scrollingTarget`, and the clamp has to stay free to
-        /// retarget that onto an edge the content moved.
         final var isReboundingFromOverscroll: Bool { _isBouncing }
 
-        /// The minimum point (in content view coordinates) that the view can be scrolled.
-        public final var minimumContentOffset: CGPoint {
-            .init(x: -_contentInsets.left, y: -_contentInsets.top)
+        open var contentInsets: NSEdgeInsets {
+            get { _contentInsets }
+            set { _contentInsets = newValue; needsLayout = true }
         }
 
-        /// The maximum point (in content view coordinates) that the view can be scrolled.
-        public final var maximumContentOffset: CGPoint {
-            let min = minimumContentOffset
-            return .init(
-                x: ceil(max(min.x, _contentSize.width - bounds.width + _contentInsets.right)),
-                y: ceil(max(min.y, _contentSize.height - bounds.height + _contentInsets.bottom))
-            )
-        }
-
-        /// The content offset of the scroll view, analogous to UIScrollView.contentOffset.
+        /// The content offset of the scroll view, analogous to `UIScrollView.contentOffset`.
         open var contentOffset: CGPoint {
             get { _contentOffset }
             set {
@@ -924,27 +427,18 @@ import QuartzCore
             }
         }
 
-        /// The total content size, analogous to UIScrollView.contentSize.
+        /// The total content size, analogous to `UIScrollView.contentSize`.
         open var contentSize: CGSize {
             get { _contentSize }
             set {
-                if _contentSize != newValue {
-                    _contentSize = newValue
-                    needsLayout = true
-                }
+                if _contentSize != newValue { _contentSize = newValue; needsLayout = true }
                 reconcileOffsetWithContentSize()
             }
-        }
-
-        /// Analogous to UIScrollView.adjustedContentInset for cross-platform code.
-        final var adjustedContentInset: NSEdgeInsets {
-            _contentInsets
         }
 
         override public init(frame: CGRect) {
             super.init(frame: frame)
             wantsLayer = true
-
             let verticalScroller = ListOverlayScroller(frame: .zero)
             verticalScroller.owner = self
             verticalScroller.overlay = scrollerOverlay
@@ -971,89 +465,44 @@ import QuartzCore
             installTouchScrolling()
         }
 
-        /// Makes the list answer a finger on a touch display (macOS 27).
-        ///
-        /// Direct touches never reach the responder chain; a gesture
-        /// recognizer is the only way to hear them. With no mouse button in
-        /// its mask this one hears nothing else, so the mouse and the trackpad
-        /// keep arriving through `scrollWheel(with:)` exactly as before.
         private final func installTouchScrolling() {
             guard #available(macOS 27.0, *) else { return }
             touchPanDriver.owner = self
-            let pan = NSPanGestureRecognizer(
-                target: touchPanDriver,
-                action: #selector(ListTouchPanDriver.handlePan(_:))
-            )
+            let pan = NSPanGestureRecognizer(target: touchPanDriver, action: #selector(ListTouchPanDriver.handlePan(_:)))
             pan.buttonMask = 0
             pan.allowedTouchTypes = .direct
             pan.delegate = touchPanDriver
             addGestureRecognizer(pan)
-            // The overlay exists for its scroller. Its own touch scrolling
-            // would move a document nobody sees, underneath a knob drag.
-            // `isTouchScrollingEnabled`, set by key: the property is new in
-            // the macOS 27 SDK, and an older one still has to build this file.
+            // Disable overlay's own macOS 27 touch scrolling via KVC so older SDKs still compile.
             scrollerOverlay.setValue(false, forKey: "touchScrollingEnabled")
         }
 
         @available(*, unavailable)
-        public required init?(coder _: NSCoder) {
-            fatalError()
-        }
+        public required init?(coder _: NSCoder) { fatalError() }
 
         override open func layout() {
             super.layout()
-            // Before the suppression below, which records the new size.
-            keepBottomAcrossResize()
-            // Before `layoutContent`, so the content-size change it makes
-            // already sees the suppression.
+            keepBottomAcrossResize() // Must run before suppression records the new size.
             suppressAutoScrollIfViewportResized()
-            // Every offset write marks this view for layout, so this is where
-            // travel is counted, whichever of the physics produced it.
             scrollLedger.accrue(offsetY: contentOffset.y)
             layoutContent()
-            // After `layoutContent`, which may have changed `contentSize`.
-            // AppKit will not re-enter `layout()` for an invalidation raised
-            // from inside it, so a scroller synced first would stay stale.
-            updateVerticalScroller()
+            updateVerticalScroller() // After `layoutContent()`, which may change `contentSize`.
         }
 
-        /// Where a subclass lays out its content, once per layout pass. Runs
-        /// inside the same layout pass that refreshes the scroller.
-        ///
-        /// `ListView` mounts, places and recycles its rows here; a subclass of
-        /// it must call `super`.
+        /// Subclass hook invoked once per layout pass. Overrides must call `super`.
         open func layoutContent() {}
 
         override open func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            // A gesture's remaining events stay with the window it began in,
-            // so a view that left it never hears the gesture end — nor the
-            // end of the native momentum it was ignoring.
             let wasTracking = _isTracking
             _isTracking = false
             _isTouchPanning = false
             _ignoresMomentumEvents = false
-            // Nothing else is left to bring back an overscroll the finger was
-            // holding when it lost the view.
             if wasTracking { reconcileOffsetWithContentSize() }
             landScrollingOutsideTheDisplayLink()
             windowDidChange()
         }
 
-        /// Lands whatever the display link was animating, now rather than on
-        /// frames that may never come.
-        ///
-        /// The link is bound to this view and ticks only while it is in a
-        /// window. A scroll the view carried out of one would stay frozen
-        /// mid-flight with nothing left to finish it — and momentum frozen
-        /// that way keeps the offset reported as the user's, which holds off
-        /// clamping and keeps the slice drain polling for as long as the view
-        /// is out. A scroll asked for before the view had a window is the
-        /// same case seen from the other side: played on arrival, it would
-        /// slide a list the reader is only now seeing for the first time.
-        ///
-        /// A spring or a rebound lands on its target; momentum has none, and
-        /// stops where it is.
         private final func landScrollingOutsideTheDisplayLink() {
             if let target = scrollingTarget {
                 cancelCurrentScrolling()
@@ -1063,25 +512,15 @@ import QuartzCore
             }
         }
 
-        /// Where a subclass hears about the view changing windows, after the
-        /// scroll view has landed whatever its link was animating.
-        ///
-        /// `ListView` settles its row animator here; a subclass of it must
-        /// call `super`.
+        /// Subclass hook invoked after window changes settle any active scroll.
         open func windowDidChange() {}
 
         override open func didAddSubview(_ subview: NSView) {
             super.didAddSubview(subview)
-            guard !isAddingRowSubview,
-                  subview !== scrollerOverlay,
-                  scrollerOverlay.superview === self
-            else { return }
+            guard !isAddingRowSubview, subview !== scrollerOverlay, scrollerOverlay.superview === self else { return }
             addSubview(scrollerOverlay, positioned: .above, relativeTo: subview)
         }
 
-        /// Inserts a row subview directly beneath ``scrollerOverlay`` so the
-        /// overlay stays topmost without bridging `subviews` or re-adding the
-        /// overlay on every row mount.
         final func addRowSubview(_ view: NSView) {
             if scrollerOverlay.superview === self {
                 isAddingRowSubview = true
@@ -1090,23 +529,6 @@ import QuartzCore
             } else {
                 addSubview(view)
             }
-        }
-
-        final func isContentOffsetWithinBounds(offset: CGPoint) -> Bool {
-            let min = minimumContentOffset
-            let max = maximumContentOffset
-            return true
-                && offset.x >= min.x && offset.x <= max.x
-                && offset.y >= min.y && offset.y <= max.y
-        }
-
-        final func nearestScrollLocationInBounds(offset: CGPoint) -> CGPoint {
-            let min = minimumContentOffset
-            let max = maximumContentOffset
-            return .init(
-                x: CGFloat.minimum(CGFloat.maximum(min.x, offset.x), max.x),
-                y: CGFloat.minimum(CGFloat.maximum(min.y, offset.y), max.y)
-            )
         }
 
         /// Brings the overlay scroller in line with the current content. Driven
