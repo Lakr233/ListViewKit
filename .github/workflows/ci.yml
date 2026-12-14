@@ -20,6 +20,9 @@ jobs:
           swift --version
           xcodebuild -version
 
+      - name: Run static invariant lints
+        run: ./Scripts/lint.sh
+
       - name: Run tests
         run: swift test
 
