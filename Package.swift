@@ -33,8 +33,7 @@ let package = Package(
         .executableTarget(
             name: "ListViewKitBenchmarks",
             dependencies: ["ListViewKit"],
-            path: "Benchmarks",
-            exclude: ["README.md"]
+            path: "Benchmarks"
         ),
     ]
 )

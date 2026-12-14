@@ -1203,4 +1203,108 @@ struct ListViewDocumentedInvariantsTests {
             #expect(try #require(animator.log.willUpdateContexts.last).isUserInteracting == false)
         }
     #endif
+
+    // MARK: - Ablation-discovered recurring failure mode guards
+
+    @Test("Unanimated scrollToBottom and scrollToRow measure destination rows lazily without measuring intervening rows")
+    func unanimatedScrollDestinationMeasuresOnlyTargetViewport() {
+        var measuredIDs: Set<Int> = []
+        let listView = makeBaseListView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        listView.estimatedRowHeight = 50
+        listView.rows {
+            ListRow(ListRowView.self)
+                .height { item, _ in
+                    measuredIDs.insert(item.id)
+                    return 60
+                }
+                .configure { _, _, _ in }
+        }
+        listView.apply((0 ..< 500).map { InvariantItem(id: $0) })
+        forceLayout(listView)
+        measuredIDs.removeAll()
+
+        listView.scrollToBottom(animated: false)
+        #expect(measuredIDs.contains(499))
+        #expect(!measuredIDs.contains(250))
+        #expect(measuredIDs.count < 20)
+        #expect(listView.isScrolledToBottom())
+
+        measuredIDs.removeAll()
+        listView.scrollToRow(at: 200, at: .top, animated: false)
+        #expect(measuredIDs.contains(200))
+        #expect(!measuredIDs.contains(100))
+        #expect(measuredIDs.count < 20)
+        #expect(abs(listView.contentOffset.y - listView.rectForRow(at: 200).minY) < 0.5)
+    }
+
+    @Test("Animated programmatic scroll snaps to destination and clears link on window transition")
+    func animatedScrollSnapsOnWindowTransition() {
+        let listView = makeBaseListView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        listView.rows {
+            ListRow(ListRowView.self)
+                .height { _, _ in 50 }
+                .configure { _, _, _ in }
+        }
+        listView.apply((0 ..< 40).map { InvariantItem(id: $0) })
+        drainPending(listView)
+
+        #if canImport(UIKit)
+            #if targetEnvironment(macCatalyst)
+                listView.scrollToBottom(animated: true)
+                #expect(listView.scrollingDisplayLink != nil)
+                listView.didMoveToWindow()
+                #expect(listView.scrollingDisplayLink == nil)
+                #expect(listView.isScrolledToBottom())
+            #else
+                let host = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+                host.addSubview(listView)
+                listView.scrollToBottom(animated: true)
+                #expect(listView.scrollingDisplayLink != nil)
+                listView.removeFromSuperview()
+                #expect(listView.scrollingDisplayLink == nil)
+                #expect(listView.isScrolledToBottom())
+            #endif
+        #elseif canImport(AppKit)
+            let window = NSWindow(
+                contentRect: CGRect(x: 0, y: 0, width: 300, height: 200),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = listView
+            forceLayout(listView)
+            listView.scrollToBottom(animated: true)
+            #expect(listView.scrollingDisplayLink != nil)
+            window.contentView = nil
+            #expect(listView.scrollingDisplayLink == nil)
+            #expect(listView.isScrolledToBottom())
+        #endif
+    }
+
+    @Test("Incremental append preserves cached heights of existing rows without triggering a full rebuild")
+    func incrementalAppendPreservesCachedHeightsWithoutRebuild() {
+        var measureCounts: [Int: Int] = [:]
+        let listView = makeBaseListView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        listView.rows {
+            ListRow(ListRowView.self)
+                .height { item, _ in
+                    measureCounts[item.id, default: 0] += 1
+                    return 50
+                }
+                .configure { _, _, _ in }
+        }
+        listView.apply((0 ..< 20).map { InvariantItem(id: $0) })
+        drainPending(listView)
+        let beforeCounts = measureCounts
+
+        for nextID in 20 ..< 25 {
+            listView.append(InvariantItem(id: nextID))
+        }
+        forceLayout(listView)
+
+        for existingID in 0 ..< 20 {
+            #expect(measureCounts[existingID] == beforeCounts[existingID])
+        }
+        #expect(listView.content.count == 25)
+    }
 }

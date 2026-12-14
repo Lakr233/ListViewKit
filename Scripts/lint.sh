@@ -193,6 +193,15 @@ else
     pass "No bare '#if canImport(AppKit)' guards in Sources/ (Mac Catalyst safe)"
 fi
 
+# 10. Internal layout/scroll storage must not be widened to public/open
+widened_storage_hits="$(grep -En '^[[:space:]]*(public|open)[[:space:]]+(final[[:space:]]+)?var[[:space:]]+(rowLayout|visibleRows|scrollingTarget|scrollDestination)\b' Sources/*.swift || true)"
+if [[ -n "$widened_storage_hits" ]]; then
+    fail "Internal storage unexpectedly widened to public/open:"
+    printf '%s\n' "$widened_storage_hits" >&2
+else
+    pass "Internal layout/scroll storage remains non-public"
+fi
+
 if [[ "$failures" -gt 0 ]]; then
     printf 'Lint failed with %d error(s).\n' "$failures" >&2
     exit 1
