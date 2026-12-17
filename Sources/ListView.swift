@@ -29,6 +29,8 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     typealias Prototype = (view: ListRowView, width: NSLayoutConstraint)
     private final var prototypes: [Int: Prototype] = [:]
     private final var rowsPendingRemoval: [ListRowView] = []
+    private final var detachingRowsDepth = 0
+    private final var mountsDeferredByDetach = false
     private final var poolGeneration = 0
     private final var rowsPendingSettle: [ListRowView] = []
     final var heldRows: [Item.ID: CFTimeInterval] = [:]
@@ -145,7 +147,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
 
         // Snapshot before recycling: AppKit display() can trigger a layout pass that must see the old state.
         let leaving = animated ? prepareDisposals(of: difference.removed) : []
-        for identifier in difference.removed { recycleRow(with: identifier)?.removeFromSuperview() }
+        detachRecycledRows { for identifier in difference.removed { recycleRow(with: identifier)?.removeFromSuperview() } }
         let departing = placeDisposals(leaving)
 
         let geometryBeforeApply = animated ? rowLayout.geometry : nil
@@ -502,6 +504,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         if ambientDuration > 0 { holdMountedRows(for: ambientDuration) }
         if isPreparationEnabled { refreshPreparationReach(); notePreparationTravel() }
         if contentOffset.y >= minimumContentOffset.y, contentOffset.y <= maximumContentOffset.y { recycleRowsOutsideViewport() }
+        else { recycleRowsOfRemovedItems() }
         let currentGeneration = (layout: rowLayout.geometryGeneration, inset: insetGeneration)
         let framesNeedUpdate = appliedRowFramesGeneration != currentGeneration
         prepareVisibleRows()
@@ -642,7 +645,9 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     }
 
     private final func canMountRow(at index: Int) -> Bool {
-        index >= 0 && index < items.count && visibleRows[items[index].id] == nil && rowLayout.height(at: index) > 0
+        // A pass run from inside a detach mounts nothing; the detach asks for another pass when it is done.
+        guard detachingRowsDepth == 0 else { mountsDeferredByDetach = true; return false }
+        return index >= 0 && index < items.count && visibleRows[items[index].id] == nil && rowLayout.height(at: index) > 0
     }
 
     final func prepareVisibleRows() {
@@ -689,7 +694,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         guard let entry = visibleRows[identifier], let index = indexByID[identifier] else { return }
         let item = items[index]
         if registrationIndex(for: item) != entry.registration {
-            recycleRow(with: identifier)?.removeFromSuperview()
+            detachRecycledRows { recycleRow(with: identifier)?.removeFromSuperview() }
             ensureRowView(at: index)
             return
         }
@@ -736,6 +741,12 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         for identifier in stale { recycleRow(with: identifier) }
     }
 
+    /// Drops rows whose item has left the content; viewport recycling does so only while the offset is in bounds.
+    private final func recycleRowsOfRemovedItems() {
+        guard visibleRows.keys.contains(where: { indexByID[$0] == nil }) else { return }
+        for identifier in visibleRows.keys.filter({ indexByID[$0] == nil }) { recycleRow(with: identifier) }
+    }
+
     final func holdMountedRows(for duration: TimeInterval) {
         guard duration > 0 else { return }
         let releaseTime = CACurrentMediaTime() + duration
@@ -764,20 +775,35 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         return entry.view
     }
 
+    /// Takes recycled row views out of the list. UIKit can lay the list out before `removeFromSuperview()` returns
+    /// (the removal hides the keyboard and a sheet lays out). A pass run then neither mounts nor detaches rows:
+    /// the pool could hand back the view being detached, leaving a mounted row outside the list.
+    private final func detachRecycledRows(_ detach: () -> Void) {
+        detachingRowsDepth += 1
+        detach()
+        detachingRowsDepth -= 1
+        // Requested here, not in the refused pass: UIKit would rerun a pass that marks itself at once.
+        guard detachingRowsDepth == 0, mountsDeferredByDetach else { return }
+        mountsDeferredByDetach = false
+        requestLayout()
+    }
+
     final func removeUnusedRowsFromSuperview() {
-        guard !rowsPendingRemoval.isEmpty else { return }
+        guard detachingRowsDepth == 0, !rowsPendingRemoval.isEmpty else { return }
         let pending = rowsPendingRemoval
         rowsPendingRemoval.removeAll(keepingCapacity: true)
-        for view in pending where !view.isMountedInList { view.removeFromSuperview() }
+        detachRecycledRows { for view in pending where !view.isMountedInList { view.removeFromSuperview() } }
     }
 
     private final func removeUnusedRowsIntersectingMountRect() {
-        guard !rowsPendingRemoval.isEmpty else { return }
+        guard detachingRowsDepth == 0, !rowsPendingRemoval.isEmpty else { return }
         let mounted = mountRect, pending = rowsPendingRemoval
         rowsPendingRemoval.removeAll(keepingCapacity: true)
-        for view in pending where !view.isMountedInList && view.superview === self {
-            if view.placedFrame.offsetBy(dx: 0, dy: -topInset).intersects(mounted) { view.removeFromSuperview() }
-            else { rowsPendingRemoval.append(view) }
+        detachRecycledRows {
+            for view in pending where !view.isMountedInList && view.superview === self {
+                if view.placedFrame.offsetBy(dx: 0, dy: -topInset).intersects(mounted) { view.removeFromSuperview() }
+                else { rowsPendingRemoval.append(view) }
+            }
         }
     }
 
