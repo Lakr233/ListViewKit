@@ -14,7 +14,10 @@
 //
 
 #if canImport(UIKit)
-// UIKit's disposal snapshot does not draw, so it cannot re-enter layout.
+// UIKit's disposal snapshot does not draw, so taking it does not re-enter the
+// list's layout. Taking a removed row's view out of the list can, though: a
+// pass runs before `removeFromSuperview()` returns when the removal hides the
+// keyboard (ListViewRemovalReentryUIKitTests).
 #elseif canImport(AppKit)
     import AppKit
     import Testing
