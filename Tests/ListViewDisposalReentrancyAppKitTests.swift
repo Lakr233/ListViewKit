@@ -14,7 +14,11 @@
 //
 
 #if canImport(UIKit)
-// UIKit's disposal snapshot does not draw, so it cannot re-enter layout.
+// UIKit's disposal snapshot does not draw, and the row's `layoutIfNeeded()`
+// before it lays out only that row, so taking it does not re-enter the list's
+// layout. UIKit does re-enter it otherwise: `layoutIfNeeded()` on the list, or
+// on a view containing it, runs a whole pass even from inside one
+// (ListViewNestedMountUIKitTests).
 #elseif canImport(AppKit)
     import AppKit
     import Testing
