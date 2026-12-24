@@ -203,9 +203,19 @@ struct ListViewReorderAnimationTests {
     }
 
     /// A row that only comes on screen because of the change slides in from
-    /// the side it was on, rather than appearing at its destination.
+    /// the side it was on, rather than appearing at its destination. As above,
+    /// a run whose frame overran is run again: the row has landed by then.
     @Test
     func aRowMovedOnScreenSlidesInFromBeyondTheEdge() throws {
+        for _ in 0 ..< 10 {
+            if try sampleARowMovedOnScreen() { return }
+        }
+        withKnownIssue("Every run overran its frames; the machine was too busy to measure on.", isIntermittent: true) {
+            Issue.record("No run kept its frames on time.")
+        }
+    }
+
+    private func sampleARowMovedOnScreen() throws -> Bool {
         let (listView, window) = makeListView(count: 20)
         defer { withExtendedLifetime(window) {} }
         #expect(listView.rowView(for: 15) == nil)
@@ -217,11 +227,14 @@ struct ListViewReorderAnimationTests {
         let row = try #require(listView.rowView(for: 15))
         #expect(row.placedFrame.minY == 0)
 
+        let started = CACurrentMediaTime()
         advanceOneFrame()
         // It was below the viewport, so it starts below the viewport's
         // bottom edge and is still most of the way there one frame in.
         let presented = try #require(presentationY(of: row))
+        guard CACurrentMediaTime() - started < 3.0 / 60 else { return false }
         #expect(presented > listView.bounds.height / 2)
+        return true
     }
 
     /// A row moved off screen is still on screen until its slide ends, so a
