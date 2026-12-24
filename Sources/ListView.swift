@@ -505,10 +505,10 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         if isPreparationEnabled { refreshPreparationReach(); notePreparationTravel() }
         if contentOffset.y >= minimumContentOffset.y, contentOffset.y <= maximumContentOffset.y { recycleRowsOutsideViewport() }
         else { recycleRowsOfRemovedItems() }
-        let currentGeneration = (layout: rowLayout.geometryGeneration, inset: insetGeneration)
-        let framesNeedUpdate = appliedRowFramesGeneration != currentGeneration
         prepareVisibleRows()
-        if framesNeedUpdate {
+        // Read after mounting: a row's `configure` can move the geometry under the rows mounted before it.
+        let currentGeneration = (layout: rowLayout.geometryGeneration, inset: insetGeneration)
+        if appliedRowFramesGeneration != currentGeneration {
             withoutImplicitAnimation { updateMountedRowFrames(animated: false) }
             appliedRowFramesGeneration = currentGeneration
         }
@@ -667,6 +667,7 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
     }
 
     /// Mounts a row view for the currently unmounted item at `index`.
+    /// If `configure` lays the list out and that pass mounts the row itself, the view dequeued here is enqueued again unused.
     open func mountRowView(at index: Int) {
         let item = items[index]
         assert(visibleRows[item.id] == nil, "row \(item.id) is already mounted")
@@ -678,11 +679,20 @@ open class ListView<Item: Identifiable & Hashable & SendableMetatype>: ListScrol
         } ?? makeRowView(forRegistrationAt: registrationIndex)
         view.beginMount()
         rowsPendingSettle.append(view)
+        let generation = (rowLayout.geometryGeneration, insetGeneration)
         withoutImplicitAnimation {
             setRowFrame(rectForRow(at: index), on: view, animated: false)
             view.prepareForReuse()
             configureRowView(view, with: item, at: index, registrationIndex: registrationIndex)
         }
+        // `configure` can lay the list out again (`layoutIfNeeded()` on it or a view containing it), and that pass saw this row unmounted.
+        let moved = (rowLayout.geometryGeneration, insetGeneration) != generation
+        guard visibleRows[item.id] == nil, let current = moved ? indexByID[item.id] : index else {
+            enqueueReusableRowView(view, forRegistrationAt: registrationIndex)
+            rowsPendingRemoval.append(view)
+            return
+        }
+        if moved { withoutImplicitAnimation { setRowFrame(rectForRow(at: current), on: view, animated: false) } }
         view.requestLayout()
         view.isMountedInList = true
         visibleRows[item.id] = (view, registrationIndex)

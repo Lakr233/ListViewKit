@@ -254,7 +254,12 @@ struct ListViewDocumentedInvariantsTests {
         #expect(listView.maintainsVisibleContentPosition == false)
         #expect(listView.preparationRange == .none)
         #expect(listView.rowAnimator == nil)
-        #expect(listView.showsVerticalScrollIndicator == true)
+        #if os(tvOS)
+            // UIKit's own default, which the list leaves alone; on tvOS that is no indicator.
+            #expect(listView.showsVerticalScrollIndicator == UIScrollView().showsVerticalScrollIndicator)
+        #else
+            #expect(listView.showsVerticalScrollIndicator == true)
+        #endif
         #expect(listView.topInset == 0)
         #expect(listView.bottomInset == 0)
         #expect(ListView<InvariantItem>.sliceBudget == 0.002)
